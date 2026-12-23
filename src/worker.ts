@@ -7,9 +7,11 @@ import {
   type ProgressInfo,
   type TextGenerationPipeline,
 } from '@huggingface/transformers';
-import { clearModelCache } from './cache';
+import { checkStorage, clearModelCache } from './cache';
 import { detectCapabilities, planLoadTargets, type LoadTarget } from './device';
-import type { WorkerEvent, WorkerRequest } from './types';
+import { createTokenMeter } from './metrics';
+import type { LoadBlock, WorkerEvent, WorkerRequest } from './types';
+import { yieldToMessages } from './yield';
 
 /**
  * Dedicated worker that owns the model. The page only exchanges the messages in
@@ -157,7 +159,7 @@ function yieldBetweenSteps(generator: TextGenerationPipeline): void {
   };
   const forward = model.forward.bind(model);
   model.forward = async (inputs) => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await yieldToMessages();
     return forward(inputs);
   };
 }
@@ -185,7 +187,14 @@ async function loadTarget(
   return { modelId, target, generator };
 }
 
-async function load(modelId: string): Promise<void> {
+/** Refusing to download is not a failure of the device, so the page is told the difference. */
+class LoadBlockedError extends Error {
+  constructor(readonly block: LoadBlock) {
+    super(block.message);
+  }
+}
+
+async function load(modelId: string, ignoreLimits: boolean): Promise<void> {
   if (loaded && loaded.modelId !== modelId) {
     await loaded.generator.dispose();
     loaded = null;
@@ -197,6 +206,9 @@ async function load(modelId: string): Promise<void> {
     for (const [index, target] of targets.entries()) {
       const tracker = createProgressTracker();
       try {
+        // Each device needs its own weights, so the space is checked per attempt.
+        const block = ignoreLimits ? null : await checkStorage(modelId, target.dtype);
+        if (block) throw new LoadBlockedError(block);
         loaded = await loadTarget(modelId, target, (info) => tracker.onProgress(info));
         break;
       } catch (error) {
@@ -209,10 +221,16 @@ async function load(modelId: string): Promise<void> {
   if (loaded) post({ type: 'ready', modelId, ...loaded.target });
 }
 
-function handleLoad(modelId: string): void {
+function handleLoad(modelId: string, ignoreLimits: boolean): void {
   loading = (loading ?? Promise.resolve())
-    .then(() => load(modelId))
-    .catch((error: unknown) => post({ type: 'load-error', message: messageOf(error) }));
+    .then(() => load(modelId, ignoreLimits))
+    .catch((error: unknown) =>
+      post({
+        type: 'load-error',
+        message: messageOf(error),
+        ...(error instanceof LoadBlockedError ? { blocked: error.block } : {}),
+      }),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -244,6 +262,7 @@ async function generate(request: GenerateRequest): Promise<void> {
   try {
     const { generator } = loaded;
     let text = '';
+    const meter = createTokenMeter();
     const streamer = new TextStreamer(generator.tokenizer, {
       skip_prompt: true,
       skip_special_tokens: true,
@@ -252,7 +271,15 @@ async function generate(request: GenerateRequest): Promise<void> {
         text += token;
         post({ type: 'token', id, token });
       },
+      token_callback_function: (tokens: bigint[]) => meter.addOutput(tokens.length),
     });
+    // The first call carries the prompt, which `skip_prompt` hides from the callbacks.
+    const put = streamer.put.bind(streamer);
+    streamer.put = (value) => {
+      meter.addPrompt(value[0]?.length ?? 0);
+      streamer.put = put;
+      put(value);
+    };
     const options = {
       max_new_tokens: request.maxNewTokens,
       // Greedy and without a repetition penalty: the penalty also counts prompt tokens, so
@@ -271,7 +298,13 @@ async function generate(request: GenerateRequest): Promise<void> {
       ],
       options as Parameters<TextGenerationPipeline>[1],
     );
-    post({ type: 'complete', id, text: text.trim(), aborted: stopper.interrupted });
+    post({
+      type: 'complete',
+      id,
+      text: text.trim(),
+      aborted: stopper.interrupted,
+      metrics: meter.read(),
+    });
   } catch (error) {
     post({ type: 'generate-error', id, message: messageOf(error) });
   } finally {
@@ -288,7 +321,7 @@ scope.addEventListener('message', ({ data }: MessageEvent<WorkerRequest>) => {
     case 'init':
     case 'preload':
       downloadGate.resume();
-      handleLoad(data.modelId);
+      handleLoad(data.modelId, data.ignoreLimits ?? false);
       break;
     case 'pause':
       downloadGate.pause();

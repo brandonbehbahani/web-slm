@@ -1,14 +1,193 @@
-/** URLs, email addresses, @handles, and numbers of two or more digits. */
-const CHECKABLE = /https?:\/\/[^\s)\]>"']+|[\w.+-]+@[\w-]+(?:\.[\w-]+)+|@\w+|\d[\d,.]*\d/g;
+/**
+ * Checks generated text against the facts it was meant to come from. Links, addresses, handles,
+ * values and names must appear in the facts as whole values. Ordinary wording cannot be judged.
+ *
+ * Known limit: a capitalised word that opens a sentence or list item ("Google hired him") looks
+ * like any other opening word, so a lone invented name in that position is not reported.
+ */
 
-const simplify = (text: string): string => text.toLowerCase().replace(/[.,;:!?]+$/, '');
+/** Alternatives are ordered: the first that matches at a position decides the kind. */
+const TOKEN = new RegExp(
+  [
+    String.raw`(?<link>[a-z][a-z\d+.-]*:\/\/[^\s)\]>"']+)`,
+    String.raw`(?<email>[\w.+-]+@[\w-]+(?:\.[\w-]+)+)`,
+    String.raw`(?<handle>@\w(?:[\w.-]*\w)?)`,
+    String.raw`(?<domain>(?:[\p{L}\p{N}][\p{L}\p{N}-]*\.)+\p{L}{2,}(?![\p{L}\p{N}])(?:[\/?#:][^\s)\]>"']*)?)`,
+    String.raw`(?<number>v?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)*)(?![\p{L}\p{N}]))`,
+    String.raw`(?<word>[\p{L}\p{N}][\p{L}\p{M}\p{N}]*)`,
+  ].join('|'),
+  'giu',
+);
+
+type TokenKind = 'link' | 'email' | 'handle' | 'domain' | 'number' | 'word';
+
+interface Token {
+  kind: TokenKind;
+  text: string;
+  start: number;
+  /** Punctuation and spaces between the previous token and this one. */
+  gap: string;
+}
+
+/** Capitalised for reasons other than being a name, for example after a colon. */
+const PLAIN_WORDS = new Set(
+  'a an and are as at but by for from he her his i if in is it its no not of on or she so that the their they this to we with yes you'.split(
+    ' ',
+  ),
+);
+
+const LONG_MONTH =
+  /^(?:january|february|march|april|june|july|august|sept|september|october|november|december)$/;
+const SENTENCE_BREAK = /\n|[.!?…]["'”’)\]*_]*\s/;
+const LIST_MARKER_PREFIX = /(?:^|\n)[\s>#*_•-]*$/;
+/** What a stream may end with and still be shown: a plain word that is not part of a value. */
+const PLAIN_ENDING = /^[\p{L}\p{M}]+[.,!?;:]?$/u;
+
+function tokenize(text: string): Token[] {
+  const tokens: Token[] = [];
+  let end = 0;
+  for (const match of text.matchAll(TOKEN)) {
+    // Exactly one named group takes part in a match.
+    const kind = Object.entries(match.groups ?? {}).find(([, value]) => value !== undefined)?.[0];
+    tokens.push({
+      kind: kind as TokenKind,
+      text: match[0],
+      start: match.index,
+      gap: text.slice(end, match.index),
+    });
+    end = match.index + match[0].length;
+  }
+  return tokens;
+}
+
+const describe = (text: string): string => text.toLowerCase().replace(/[.,;:!?*_`]+$/, '');
+
+const linkKey = (text: string): string =>
+  describe(text)
+    .replace(/^https?:\/\//, '')
+    .replace(/^www\./, '')
+    .replace(/\/$/, '');
+
+const numberKey = (text: string): string => text.toLowerCase().replaceAll(',', '');
+
+/** Folds case, accents, plurals and month names, which a model may write differently. */
+function wordKey(text: string): string {
+  const word = text.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase();
+  if (LONG_MONTH.test(word)) return word.slice(0, 3);
+  return word.length > 3 && /[^s]s$/.test(word) ? word.slice(0, -1) : word;
+}
+
+const isAdjacent = (token: Token): boolean => token.gap === ' ' || token.gap === '-';
+const joinedKey = (first: Token, second: Token): string => wordKey(first.text + second.text);
+
+function indexSources(sources: string) {
+  const links = new Set<string>();
+  /** Emails and handles. */
+  const addresses = new Set<string>();
+  const numbers = new Set<string>();
+  /** Single words, and neighbours written as one word: "Place Brush" also covers "PlaceBrush". */
+  const words = new Set<string>();
+  let previous: Token | undefined;
+  for (const token of tokenize(sources)) {
+    if (token.kind === 'link' || token.kind === 'domain') links.add(linkKey(token.text));
+    else if (token.kind === 'email' || token.kind === 'handle') addresses.add(describe(token.text));
+    else {
+      if (token.kind === 'number') numbers.add(numberKey(token.text));
+      else words.add(wordKey(token.text));
+      if (previous && isAdjacent(token)) words.add(joinedKey(previous, token));
+    }
+    previous = token;
+  }
+  return { links, addresses, numbers, words };
+}
+
+export interface GroundingCheck {
+  /** Details the sources do not contain, in lower case and without duplicates. */
+  findUnsupported(text: string): string[];
+  /**
+   * The start of an unfinished text that is safe to show: it stops before the first unsupported
+   * detail, and before an ending that could still grow into a link, address or number.
+   */
+  verifiedPrefix(text: string): string;
+}
+
+/** Indexes the sources once, so that a growing answer can be checked on every token. */
+export function createGroundingCheck(sources: string): GroundingCheck {
+  const known = indexSources(sources);
+
+  function isKnownWord(tokens: Token[], index: number): boolean {
+    const token = tokens[index];
+    if (!token || known.words.has(wordKey(token.text))) return true;
+    // "Tidepool Hub" for "TidepoolHub".
+    const previous = tokens[index - 1];
+    const next = tokens[index + 1];
+    return Boolean(
+      (previous && isAdjacent(token) && known.words.has(joinedKey(previous, token))) ||
+        (next && isAdjacent(next) && known.words.has(joinedKey(token, next))),
+    );
+  }
+
+  function scan(text: string): Token[] {
+    const tokens = tokenize(text);
+    let afterListMarker = false;
+    return tokens.filter((token, index) => {
+      const { kind, gap, start } = token;
+      const previous = tokens[index - 1];
+      // A full stop after a single letter belongs to "e.g." or an initial.
+      const opensSentence =
+        !previous || afterListMarker || (SENTENCE_BREAK.test(gap) && previous.text.length > 1);
+      afterListMarker = false;
+
+      switch (kind) {
+        case 'link':
+        case 'domain':
+          return !known.links.has(linkKey(token.text));
+        case 'email':
+        case 'handle':
+          return !known.addresses.has(describe(token.text));
+        case 'number': {
+          const rest = text.slice(start + token.text.length, start + token.text.length + 4);
+          if (
+            /^\d{1,2}$/.test(token.text) &&
+            /^[.)][*_]*\s/.test(rest) &&
+            (index === 0 || gap.includes('\n')) &&
+            LIST_MARKER_PREFIX.test(gap)
+          ) {
+            afterListMarker = true;
+            return false;
+          }
+          const key = numberKey(token.text);
+          return !known.numbers.has(key) && !known.numbers.has(key.replace(/^v/, ''));
+        }
+        case 'word': {
+          const hasDigit = /\p{N}/u.test(token.text);
+          // "NASA" and "OpenAI" are names wherever they stand.
+          const looksLikeName =
+            /.\p{Lu}/u.test(token.text) || (/^\p{Lu}/u.test(token.text) && !opensSentence);
+          const isPlain = !looksLikeName || PLAIN_WORDS.has(token.text.toLowerCase());
+          return (hasDigit || !isPlain) && !isKnownWord(tokens, index);
+        }
+      }
+    });
+  }
+
+  return {
+    findUnsupported: (text) => [...new Set(scan(text).map((token) => describe(token.text)))],
+    verifiedPrefix(text) {
+      const lastWord = text.search(/\S*$/);
+      const complete = PLAIN_ENDING.test(text.slice(lastWord)) ? text : text.slice(0, lastWord);
+      const unsupported = scan(complete)[0];
+      if (!unsupported) return complete;
+      // Also drops what is attached to the detail, such as "$" or the label of a link.
+      return complete.slice(0, complete.slice(0, unsupported.start).search(/\S*$/));
+    },
+  };
+}
 
 /**
- * Finds details in a generated answer that its sources do not contain. This catches
- * invented links, addresses, dates and figures. It cannot judge ordinary wording.
+ * Finds details in a generated answer that its sources do not contain. Pass verified facts only:
+ * anything a visitor typed would vouch for itself.
  */
 export function findUnsupportedDetails(answer: string, sources: string): string[] {
-  const supported = sources.toLowerCase();
-  const details = (answer.match(CHECKABLE) ?? []).map(simplify);
-  return [...new Set(details)].filter((detail) => !supported.includes(detail));
+  return createGroundingCheck(sources).findUnsupported(answer);
 }

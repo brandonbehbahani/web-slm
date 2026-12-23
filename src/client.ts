@@ -1,13 +1,17 @@
 import { clearModelCache } from './cache';
-import { answerFromKnowledge, retrieveKnowledge, toCitation } from './fallback';
-import { findUnsupportedDetails } from './grounding';
-import { BRANDON_PORTFOLIO_KNOWLEDGE, buildSystemPrompt } from './knowledge/portfolio';
+import { checkMemory } from './device';
+import { answerFromKnowledge, limitQuestion, retrieveKnowledge, toCitation } from './fallback';
+import { createGroundingCheck } from './grounding';
+import { BRANDON_PORTFOLIO_KNOWLEDGE, buildSystemPrompt, formatFacts } from './knowledge/portfolio';
 import { DEFAULT_MODEL_ID } from './models';
 import type {
   AskOptions,
   AskResponse,
   Citation,
+  GenerationMetrics,
   KnowledgeEntry,
+  LoadBlock,
+  PreloadOptions,
   SLMStateListener,
   SLMStateSnapshot,
   WebSLMConfig,
@@ -21,8 +25,10 @@ export interface WebSLMClient {
    * Downloads and starts the model. Resolves when it is ready and rejects when it
    * cannot load. Calling it again joins the load in progress, resumes a paused one,
    * or retries after an error. An explicit call is honoured even with data saver on.
+   * Rejects without downloading, and sets `blocked` in the state, on devices with too little
+   * memory or storage. `ignoreLimits` skips that check.
    */
-  preload(): Promise<void>;
+  preload(options?: PreloadOptions): Promise<void>;
   /** Pauses the download, or cancels a scheduled idle preload. */
   pausePreload(): void;
   resumePreload(): void;
@@ -32,7 +38,7 @@ export interface WebSLMClient {
    * One answer is generated at a time: a new question stops the previous one.
    */
   ask(question: string, options?: AskOptions): Promise<AskResponse>;
-  /** Stops the current answer, which resolves with the text generated so far. */
+  /** Stops the current answer, which resolves with the checked text generated so far. */
   abort(): void;
   /** Immutable snapshot; the reference only changes when the state does. */
   getStatus(): SLMStateSnapshot;
@@ -61,14 +67,18 @@ function defer<T>(): Deferred<T> {
 
 interface PendingAnswer {
   id: string;
-  text: string;
-  onToken: AskOptions['onToken'];
-  finish: (text: string, aborted: boolean) => void;
+  receive: (token: string) => void;
+  /** Settles with the finished answer, if its details are in the facts. */
+  complete: (text: string, metrics: GenerationMetrics | undefined) => void;
+  /** Settles with the checked part of the text so far. */
+  stop: () => void;
   fail: (reason: string) => void;
 }
 
 const DEFAULT_TOP_K = 2;
 const DEFAULT_MAX_NEW_TOKENS = 220;
+/** Long enough for a fast GPU to answer first, short enough to feel immediate. */
+const PREVIEW_DELAY_MS = 400;
 const IDLE_TIMEOUT_MS = 10_000;
 const IDLE_FALLBACK_DELAY_MS = 2_000;
 
@@ -111,6 +121,7 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
     modelId,
     progress: null,
     error: workersSupported ? null : 'Web Workers are not available in this environment.',
+    blocked: null,
   };
   let worker: WorkerLike | null = null;
   let load: Deferred<void> | null = null;
@@ -171,10 +182,17 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
     pending?.fail(reason);
   }
 
-  function failLoad(message: string): void {
+  function failLoad(message: string, blocked: LoadBlock | null = null): void {
     const failed = load;
     load = null;
-    setState({ status: 'error', device: 'fallback', dtype: null, progress: null, error: message });
+    setState({
+      status: 'error',
+      device: 'fallback',
+      dtype: null,
+      progress: null,
+      error: message,
+      blocked,
+    });
     failed?.reject(new Error(message));
   }
 
@@ -204,15 +222,15 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
         break;
       }
       case 'load-error':
-        failLoad(event.message);
+        failLoad(event.message, event.blocked);
         break;
       case 'token':
-        if (pending?.id !== event.id) break;
-        pending.text += event.token;
-        pending.onToken?.(event.token, pending.text);
+        if (pending?.id === event.id) pending.receive(event.token);
         break;
       case 'complete':
-        if (pending?.id === event.id) pending.finish(event.text, event.aborted);
+        if (pending?.id !== event.id) break;
+        if (event.aborted) pending.stop();
+        else pending.complete(event.text, event.metrics);
         break;
       case 'generate-error':
         if (pending?.id === event.id) pending.fail(event.message);
@@ -236,7 +254,7 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
     return wasScheduled;
   }
 
-  async function preload(): Promise<void> {
+  async function preload({ ignoreLimits = false }: PreloadOptions = {}): Promise<void> {
     assertAlive();
     cancelIdlePreload();
     if (state.status === 'fallback-only') throw new Error(state.error ?? 'The SLM is unavailable.');
@@ -249,18 +267,24 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
       return load.promise;
     }
 
+    const lowMemory = ignoreLimits ? null : checkMemory();
+    if (lowMemory) {
+      failLoad(lowMemory.message, lowMemory);
+      throw new Error(lowMemory.message);
+    }
+
     try {
       startWorker();
     } catch (error) {
       // For example a cross-origin worker script or a strict CSP. Retrying cannot help.
       const message = `The model worker could not start: ${messageOf(error)}`;
-      setState({ status: 'fallback-only', error: message });
+      setState({ status: 'fallback-only', error: message, blocked: null });
       throw new Error(message);
     }
     const current = defer<void>();
     load = current;
-    setState({ status: 'downloading', progress: null, error: null });
-    send({ type: 'preload', modelId });
+    setState({ status: 'downloading', progress: null, error: null, blocked: null });
+    send({ type: 'preload', modelId, ...(ignoreLimits ? { ignoreLimits } : {}) });
     return current.promise;
   }
 
@@ -299,16 +323,26 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
     options: AskOptions,
     startedAt: number,
   ): Promise<AskResponse> {
-    pending?.finish(pending.text, true);
+    pending?.stop();
 
     const { device } = state;
     const citations: Citation[] = entries.map(toCitation);
     const systemPrompt = buildSystemPrompt(knowledge, entries);
+    // Without the question and the instructions, which would vouch for whatever they mention.
+    const grounding = createGroundingCheck(`${knowledge.subject.name}\n${formatFacts(entries)}`);
     const id = createId();
 
     return new Promise((resolve) => {
+      let received = '';
+      /** The part of `received` that was checked and passed on. */
+      let released = '';
+      let settled = false;
+      let previewTimer: ReturnType<typeof setTimeout> | undefined;
+
       const onAbort = (): void => abort();
       const settle = (response: AskResponse): void => {
+        settled = true;
+        clearTimeout(previewTimer);
         options.signal?.removeEventListener('abort', onAbort);
         pending = null;
         if (state.status === 'generating') setState({ status: 'ready' });
@@ -319,33 +353,57 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
         settle({ ...answer, latencyMs: performance.now() - startedAt, fallbackReason: reason });
       };
 
+      const respond = (text: string, extra: Partial<AskResponse>): void =>
+        settle({
+          question,
+          text,
+          source: 'slm',
+          device,
+          latencyMs: performance.now() - startedAt,
+          citations,
+          ...extra,
+        });
+      const release = (checked: string): void => {
+        if (checked.length <= released.length) return;
+        const chunk = checked.slice(released.length);
+        released = checked;
+        if (checked.trim()) clearTimeout(previewTimer);
+        options.onToken?.(chunk, checked);
+      };
+
       pending = {
         id,
-        text: '',
-        onToken: options.onToken,
         fail,
-        finish: (text, aborted) => {
-          if (aborted) send({ type: 'abort', id });
-          if (!aborted && !text.trim()) {
+        receive: (token) => {
+          received += token;
+          release(grounding.verifiedPrefix(received));
+        },
+        complete: (text, metrics) => {
+          if (!text.trim()) {
             fail('The model returned an empty answer.');
             return;
           }
-          const unsupported = findUnsupportedDetails(text, `${systemPrompt}\n${question}`);
-          if (!aborted && unsupported.length > 0) {
+          const unsupported = grounding.findUnsupported(text);
+          if (unsupported.length > 0) {
             fail(`The model added unverified details: ${unsupported.join(', ')}`);
             return;
           }
-          settle({
-            question,
-            text,
-            source: 'slm',
-            device,
-            latencyMs: performance.now() - startedAt,
-            citations,
-            ...(aborted ? { aborted } : {}),
-          });
+          // The end of the stream was held back in case it was the start of a detail.
+          if (grounding.findUnsupported(received).length === 0) release(received);
+          // `onToken` may have aborted or asked something else.
+          if (!settled) respond(text, metrics ? { metrics } : {});
+        },
+        stop: () => {
+          send({ type: 'abort', id });
+          respond(released, { aborted: true });
         },
       };
+      if (options.onPreview) {
+        previewTimer = setTimeout(() => {
+          const preview = answerFromKnowledge(knowledge, question);
+          options.onPreview?.({ ...preview, latencyMs: performance.now() - startedAt });
+        }, PREVIEW_DELAY_MS);
+      }
       options.signal?.addEventListener('abort', onAbort, { once: true });
       setState({ status: 'generating' });
 
@@ -354,7 +412,7 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
           type: 'generate',
           id,
           systemPrompt,
-          question,
+          question: limitQuestion(question),
           maxNewTokens: options.maxNewTokens ?? defaultMaxNewTokens,
         });
       } catch (error) {
@@ -379,7 +437,7 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
 
   /** Settles right away; the worker stops at its next token. */
   function abort(): void {
-    pending?.finish(pending.text, true);
+    pending?.stop();
   }
 
   // -- Housekeeping ---------------------------------------------------------

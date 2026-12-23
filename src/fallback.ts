@@ -23,6 +23,25 @@ const MIN_COVERAGE = 0.5;
 /** Entries scoring below this share of the best match are treated as noise. */
 const RELATED_RATIO = 0.55;
 
+/** Longest question that is searched, shown and given to the model. */
+export const MAX_QUESTION_LENGTH = 2_000;
+const MAX_REPEATED_WORDS = 8;
+const MAX_REPEATED_WORD_LENGTH = 40;
+
+/**
+ * Shortens an oversized question to its start and end, where the actual question usually is.
+ * The work after this is bounded, whatever was pasted.
+ */
+export function limitQuestion(question: string): string {
+  if (question.length <= MAX_QUESTION_LENGTH) return question;
+  const separator = ' … ';
+  const half = (MAX_QUESTION_LENGTH - separator.length) / 2;
+  // Words cut in half would look like unknown words.
+  const start = question.slice(0, half).replace(/\s\S*$/, '');
+  const end = question.slice(-half).replace(/^\S*\s/, '');
+  return `${start}${separator}${end}`;
+}
+
 /** Lowercases, strips accents ("Café" -> "cafe") and turns punctuation into spaces. */
 function normalize(text: string): string {
   return text
@@ -144,7 +163,7 @@ function rank(index: PackIndex, query: string): ScoredKnowledge[] {
 
 /** Relevant entries, highest score first. Empty when nothing matches well enough. */
 export function retrieveKnowledge(pack: KnowledgePack, query: string, topK = 3): ScoredKnowledge[] {
-  return rank(indexPack(pack), query).slice(0, Math.max(0, topK));
+  return rank(indexPack(pack), limitQuestion(query)).slice(0, Math.max(0, topK));
 }
 
 export function toCitation(entry: KnowledgeEntry): Citation {
@@ -171,6 +190,17 @@ function renderUnknown(pack: KnowledgePack, contact: KnowledgeEntry | undefined)
   return blocks.join('\n\n');
 }
 
+/** The visitor's own spelling of the unknown words, capped so a pasted text is not echoed. */
+function quoteUnknown(query: string, unknown: ReadonlySet<string>): string {
+  const found = [...new Set(words(query).filter((word) => unknown.has(stem(word))))];
+  const quoted = found
+    .slice(0, MAX_REPEATED_WORDS)
+    .map((word) =>
+      word.length > MAX_REPEATED_WORD_LENGTH ? `${word.slice(0, MAX_REPEATED_WORD_LENGTH)}…` : word,
+    );
+  return `${quoted.join(' ')}${found.length > MAX_REPEATED_WORDS ? ' …' : ''}`;
+}
+
 /** Answers from the pack alone. Synchronous, and never throws for a valid pack. */
 export function answerFromKnowledge(pack: KnowledgePack, query: string): AskResponse {
   const startedAt = performance.now();
@@ -184,14 +214,16 @@ export function answerFromKnowledge(pack: KnowledgePack, query: string): AskResp
   });
 
   const index = indexPack(pack);
-  const ranked = rank(index, query);
+  const limited = limitQuestion(query);
+  const terms = queryTerms(index, limited);
+  const ranked = rank(index, limited);
   const best = ranked[0];
 
   if (!best) {
     const find = (id: string | undefined): KnowledgeEntry | undefined =>
       pack.entries.find((entry) => entry.id === id);
     // A greeting or "who is Brandon?" leaves no terms: introduce the subject.
-    const intro = queryTerms(index, query).length === 0 ? find(pack.defaultEntryId) : undefined;
+    const intro = terms.length === 0 ? find(pack.defaultEntryId) : undefined;
     if (intro) return respond(renderEntry(intro), [intro]);
     const contact = find(pack.contactEntryId);
     return respond(renderUnknown(pack, contact), contact ? [contact] : []);
@@ -202,10 +234,10 @@ export function answerFromKnowledge(pack: KnowledgePack, query: string): AskResp
 
   // "Kubernetes experience" matches the experience entry, but the pack never mentions
   // Kubernetes. Say so instead of letting a general answer imply otherwise.
-  const unknown = queryTerms(index, query).filter((term) => !index.documentFrequency.has(term));
-  if (unknown.length > 0) {
-    const original = words(query).filter((word) => unknown.includes(stem(word)));
-    blocks.push(`I don't have verified information about “${original.join(' ')}”, but this may help:`);
+  const unknown = new Set(terms.filter((term) => !index.documentFrequency.has(term)));
+  if (unknown.size > 0) {
+    const quoted = quoteUnknown(limited, unknown);
+    blocks.push(`I don't have verified information about “${quoted}”, but this may help:`);
   }
   blocks.push(renderEntry(best.entry));
 

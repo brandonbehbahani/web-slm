@@ -289,8 +289,14 @@ a {
   text-underline-offset: 2px;
 }
 
-.waiting {
+.waiting,
+.refining {
   color: var(--muted);
+}
+
+.refining {
+  font-size: 12px;
+  animation: pulse 1.8s ease-in-out infinite;
 }
 
 .meta {

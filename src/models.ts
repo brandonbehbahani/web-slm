@@ -23,6 +23,11 @@ export const SUPPORTED_MODELS: readonly ModelInfo[] = [
 
 export const DEFAULT_MODEL_ID = 'HuggingFaceTB/SmolLM2-360M-Instruct';
 
+/** Null for models that are not in the list. */
+export function getDownloadBytes(modelId: string, dtype: SLMDtype): number | null {
+  return SUPPORTED_MODELS.find((candidate) => candidate.id === modelId)?.bytes[dtype] ?? null;
+}
+
 export function formatBytes(bytes: number): string {
   if (bytes < 1_000_000) return `${Math.round(bytes / 1000)} KB`;
   if (bytes < 1_000_000_000) return `${Math.round(bytes / 1_000_000)} MB`;

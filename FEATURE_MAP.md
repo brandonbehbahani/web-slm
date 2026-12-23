@@ -6,19 +6,21 @@
 | --- | --- | --- |
 | `src/index.ts` | Public exports. Built to `dist/web-slm.js`. | everything below |
 | `src/types.ts` | Shared types, including the worker protocol. | – |
-| `src/client.ts` | `createWebSLM`: state machine, worker lifecycle, choosing how to answer. | `fallback`, `grounding`, `knowledge`, `cache`, `models` |
-| `src/worker.ts` | Owns the model: device choice, pausable download, generation, abort. | Transformers.js, `device`, `cache` |
-| `src/fallback.ts` | `retrieveKnowledge` and `answerFromKnowledge`: scoring and instant answers. | `types` |
-| `src/grounding.ts` | Finds links, addresses, handles and numbers that the facts do not contain. | – |
-| `src/knowledge/portfolio.ts` | Brandon's knowledge pack and `buildSystemPrompt`. | `types` |
-| `src/device.ts` | WebGPU, shader-f16 and WASM detection, and the order to try them. | `types` |
-| `src/cache.ts` | Clears and inspects the model cache. | – |
+| `src/client.ts` | `createWebSLM`: state machine, worker lifecycle, choosing how to answer. | `fallback`, `grounding`, `knowledge`, `cache`, `device`, `models` |
+| `src/worker.ts` | Owns the model: device choice, storage check, pausable download, generation, abort. | Transformers.js, `device`, `cache`, `metrics`, `yield` |
+| `src/metrics.ts` | `createTokenMeter`: prompt tokens, output tokens, first-token time and rate. | `types` |
+| `src/yield.ts` | `yieldToMessages`: lets an `abort` through between WASM steps, without the 4 ms timer clamp. | – |
+| `src/fallback.ts` | `retrieveKnowledge` and `answerFromKnowledge`: scoring and instant answers. `limitQuestion` caps the input at `MAX_QUESTION_LENGTH`. | `types` |
+| `src/grounding.ts` | `createGroundingCheck`: finds links, addresses, handles, values and names that the facts do not contain, and the part of an unfinished text that is safe to show. | – |
+| `src/knowledge/portfolio.ts` | Brandon's knowledge pack, `buildSystemPrompt`, and `formatFacts`, which the grounding check shares with the prompt. | `types` |
+| `src/device.ts` | WebGPU, software GPU, shader-f16 and WASM detection, the order to try them, and `checkMemory`. | `types` |
+| `src/cache.ts` | Clears and inspects the model cache. `checkStorage` compares the download with the free space. | `models`, `types` |
 | `src/models.ts` | Known models, download sizes, byte formatting. | `types` |
-| `src/widget.ts` | `WebSLMWidget.mount`: the chat interface. | `client`, `markdown`, `models` |
+| `src/widget.ts` | `WebSLMWidget.mount`: the chat interface. | `client`, `fallback`, `markdown`, `models` |
 | `src/widget.css` | Widget styles, inlined into the shadow root. | – |
 | `src/markdown.ts` | Safe rendering of a small Markdown subset to DOM nodes. | – |
 | `index.html`, `demo/` | Demo page with the live inspector. | `src/index`, `src/models` |
-| `tests/` | Retrieval, pack integrity, grounding check, and client tests with a mock worker. | – |
+| `tests/` | Retrieval, pack integrity, grounding check, device limits, token metrics, and client tests with a mock worker. | – |
 | `tests/adversarial.test.ts` | Prompt injection, out-of-scope questions, extreme input, abort and grounding edge cases. Known gaps are pinned with `it.fails` and `it.todo`. | `client`, `fallback`, `grounding`, `knowledge` |
 | `scripts/bench.mjs` | `npm run bench`: bundle sizes, instant-answer latency and a retrieval scorecard. Runs in Node, without a browser or model. | a built `dist/` |
 
@@ -26,19 +28,21 @@
 
 ### Loading the model
 
-1. `client.preload()` creates the worker and sends `preload`. With `preloadOnIdle`, this happens when the page is idle, unless data saver is on.
-2. The worker detects devices and tries them in order: WebGPU with `q4f16` (or `q4` without shader-f16), then WASM with `q4`.
+1. `client.preload()` runs `checkMemory`, creates the worker and sends `preload`. With `preloadOnIdle`, this happens when the page is idle, unless data saver is on.
+2. The worker detects devices and tries them in order: WebGPU with `q4f16` (or `q4` without shader-f16), then WASM with `q4`. A software GPU counts as no WebGPU. Before each attempt `checkStorage` makes sure that the weights fit or are cached.
 3. `progress` events report the download. `pause` stops reading the response, so the transfer stalls; `resume` continues it.
 4. `loading` follows once the weights are in. On WebGPU a one-token run then compiles the shaders and proves that the GPU works.
 5. `ready` carries the device and dtype. A failed download gives `load-error` and does not try another device.
+6. A refused load ends in `error` with `blocked` set to the reason. `preload({ ignoreLimits: true })` skips both checks.
 
 ### Answering a question
 
 1. `client.ask()` checks the state. If the model is not ready, `answerFromKnowledge` answers.
 2. `retrieveKnowledge` picks the relevant entries. No match, or a best match marked `exact`, is also answered from the pack.
-3. Otherwise `buildSystemPrompt` turns the entries into a prompt and the worker streams `token` events.
-4. On `complete`, `findUnsupportedDetails` compares the text with the prompt. Unsupported details, errors and empty answers fall back to the pack, with `fallbackReason` set.
-5. A new question or `abort()` settles the current answer immediately. The worker stops at its next token.
+3. Otherwise `buildSystemPrompt` turns the entries into a prompt and the worker streams `token` events. `onToken` only receives text that `verifiedPrefix` has cleared.
+4. If no checked text arrives within 400 ms, `onPreview` receives the pack's answer. The widget shows it until the final answer is there.
+5. On `complete`, `findUnsupported` compares the text with the facts, without the question or the instructions. The answer carries the worker's token `metrics`. Unsupported details, errors and empty answers fall back to the pack, with `fallbackReason` set.
+6. A new question or `abort()` settles the current answer immediately, with the checked text only. The worker stops at its next token.
 
 ### Client states
 

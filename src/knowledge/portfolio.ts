@@ -434,6 +434,11 @@ function formatEntryForPrompt(entry: KnowledgeEntry): string {
     .join('\n');
 }
 
+/** The facts of these entries as the model sees them, and as its answers are checked. */
+export function formatFacts(entries: readonly KnowledgeEntry[]): string {
+  return entries.map(formatEntryForPrompt).join('\n\n');
+}
+
 /**
  * Builds the grounded system prompt. It is short and ends with the facts on purpose:
  * models this small follow a few plain instructions, and copy best from text that is
@@ -454,6 +459,6 @@ export function buildSystemPrompt(
     `If the information does not answer the question, say you do not have verified information about that.`,
     '',
     'Information:',
-    entries.map(formatEntryForPrompt).join('\n\n'),
+    formatFacts(entries),
   ].join('\n');
 }

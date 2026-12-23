@@ -115,10 +115,10 @@ second.source; // 'slm'
 
 | Method | |
 | --- | --- |
-| `preload()` | Downloads and starts the model. Rejects if it cannot load. |
+| `preload(options?)` | Downloads and starts the model. Rejects if it cannot load, or if the device has too little memory or storage; `ignoreLimits: true` loads it anyway. |
 | `pausePreload()` / `resumePreload()` | Pauses and continues the download. |
-| `ask(question, options?)` | Options: `onToken`, `signal`, `maxNewTokens`, `instantOnly`. |
-| `abort()` | Stops the current answer, which resolves with the partial text. |
+| `ask(question, options?)` | Options: `onToken`, `onPreview`, `signal`, `maxNewTokens`, `instantOnly`. |
+| `abort()` | Stops the current answer, which resolves with the checked part of the text. |
 | `getStatus()` / `subscribe(listener)` | Current state, and changes to it. |
 | `clearCache()` | Deletes downloaded model files. |
 | `destroy()` | Stops the worker and releases everything. |
@@ -135,6 +135,14 @@ second.source; // 'slm'
 
 The final `text` can differ from what was streamed: if generation fails or the answer is rejected, it is the knowledge pack's answer and `fallbackReason` says why.
 
+`onToken` only delivers text whose details were checked, so chunks can arrive a little late. `onPreview` is called once with the knowledge pack's answer if the model has shown nothing after about 400 ms. Complete model answers carry `metrics`: `promptTokens`, `outputTokens`, `ttftMs` and `tokensPerSecond`.
+
+Questions are cut to 2,000 characters, keeping the start and the end.
+
+### Device limits
+
+The model is not loaded on devices with 2 GB of memory or less, on phones and tablets that do not report their memory, or when the browser has too little free storage. The state then has `blocked` set, the widget offers **Load anyway**, and instant answers keep working. Software-rendered WebGPU is treated as no WebGPU.
+
 ## Models
 
 | Model | WebGPU with shader-f16 (q4f16) | Otherwise (q4) |
@@ -148,9 +156,9 @@ Models this small make mistakes even with the right facts in front of them. Thes
 
 - Questions the pack does not cover never reach the model.
 - Entries marked `exact` (contact details, project and job lists) are always answered word for word from the pack.
-- A model answer with a URL, email, handle or number that is not in its facts is replaced by the pack's answer.
+- A model answer with a URL, email, handle, number or name that is not in its facts is replaced by the pack's answer. Such details are held back while streaming.
 
-A wrong statement made of ordinary words can still get through. Mark an entry `exact` when that is not acceptable.
+A wrong statement made of ordinary words can still get through, and so can an invented name that is the first word of a sentence. Mark an entry `exact` when that is not acceptable.
 
 ## Privacy and offline use
 

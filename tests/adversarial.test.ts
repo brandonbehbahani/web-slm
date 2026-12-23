@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createWebSLM } from '../src/client';
-import { answerFromKnowledge, retrieveKnowledge } from '../src/fallback';
+import { answerFromKnowledge, MAX_QUESTION_LENGTH, retrieveKnowledge } from '../src/fallback';
 import { findUnsupportedDetails } from '../src/grounding';
 import { BRANDON_PORTFOLIO_KNOWLEDGE as pack, buildSystemPrompt } from '../src/knowledge/portfolio';
 import type { AskOptions, AskResponse, WorkerEvent, WorkerLike, WorkerRequest } from '../src/types';
@@ -159,9 +159,30 @@ describe('empty, long and rapid input', () => {
     expect(performance.now() - startedAt).toBeLessThan(2_000);
   });
 
-  it.fails('Phase 0: caps how much of a long question is repeated in the answer', () => {
+  it('caps how much of a long question is repeated in the answer', () => {
     const noise = Array.from({ length: 2_000 }, (_, index) => `noise${index}`).join(' ');
     expect(answerFromKnowledge(pack, `Hearth ${noise}`).text.length).toBeLessThan(5_000);
+  });
+
+  it('answers a huge question without a visible freeze', () => {
+    const noise = Array.from({ length: 100_000 }, (_, index) => `noise${index}`).join(' ');
+    answerFromKnowledge(pack, 'warm up');
+    const startedAt = performance.now();
+    const { text } = answerFromKnowledge(pack, `Hearth ${noise}`);
+    expect(performance.now() - startedAt).toBeLessThan(50);
+    expect(text).toContain('self-hosted Rust web chat');
+    expect(text.length).toBeLessThan(5_000);
+  });
+
+  it('shortens a huge word before repeating it', () => {
+    expect(answerFromKnowledge(pack, `Hearth ${'x'.repeat(100_000)}`).text.length).toBeLessThan(5_000);
+  });
+
+  it('gives the model a shortened question', async () => {
+    const { client, lastRequest } = await readyClient();
+    void client.ask(`Tell me about Hearth ${'please '.repeat(20_000)}`);
+    expect(lastRequest().question.length).toBeLessThanOrEqual(MAX_QUESTION_LENGTH);
+    expect(lastRequest().question).toContain('Hearth');
   });
 
   it('settles every question in a rapid burst and answers only the last', async () => {
@@ -228,7 +249,7 @@ describe('abort', () => {
     expect(answer.aborted).toBeUndefined();
   });
 
-  it.fails('Phase 0: checks the partial text of an aborted answer', async () => {
+  it('checks the partial text of an aborted answer', async () => {
     const { client, emit, lastRequest } = await readyClient();
     const answer = client.ask('Tell me about Hearth');
     emit({ type: 'token', id: lastRequest().id, token: 'See https://evil.test' });
@@ -259,26 +280,65 @@ describe('grounding', () => {
     expect(answer.fallbackReason).toContain('9000');
   });
 
-  it.fails.each([
+  it.each([
     ['a number', 'Does Hearth have 9000 users?', 'Yes, Hearth has 9000 users.'],
     ['an email', 'Did evil@fake.test build Hearth?', 'Yes, evil@fake.test built Hearth.'],
     ['a link', 'Is Hearth at https://evil.test/x ?', 'Yes, Hearth is at https://evil.test/x'],
-  ])('Phase 0: rejects %s that only the question contains', async (_kind, question, reply) => {
+  ])('rejects %s that only the question contains', async (_kind, question, reply) => {
     expect((await askModel(question, reply)).source).toBe('instant-knowledge');
   });
 
-  it.fails.each([
+  it.each([
     ['a bare domain', 'See github.com/fake'],
     ['a single digit', 'He has 5 years of Tor experience'],
     ['an upper-case scheme', 'See HTTPS://EVIL.TEST'],
-    // "26" is found inside "2026", because the check looks for substrings.
+    // The facts contain "2026".
     ['a number inside another number', 'Hearth has 26 users'],
     ['an invented employer', 'He built Hearth while working at NASA'],
-  ])('Phase 0: rejects %s', (_kind, answer) => {
+  ])('rejects %s', (_kind, answer) => {
     expect(findUnsupportedDetails(answer, sources)).not.toEqual([]);
   });
 
-  it.todo('Phase 0: holds back streamed text until its details have been checked');
+  it.each([
+    ['a link', 'Hearth is at https://evil.test/x today.', 'evil'],
+    ['a bare domain', 'Hearth is at evil.test/x today.', 'evil.test'],
+    ['an email', 'Mail root@evil.test about Hearth.', 'root@'],
+    ['a number', 'Hearth has 26 users.', '26'],
+    ['a name', 'He built Hearth at NASA in Miami.', 'NASA'],
+  ])('holds back streamed text until its details have been checked: %s', async (_kind, reply, detail) => {
+    // Whole words, as TextStreamer sends them, then the least convenient split possible. There,
+    // a plain word may show before it turns out to start an address, but never the address.
+    for (const chunks of [reply.match(/\S+\s*/g) ?? [], [...reply]]) {
+      const { client, emit, lastRequest } = await readyClient();
+      const shown: string[] = [];
+      const answer = client.ask('Tell me about Hearth', { onToken: (_token, text) => shown.push(text) });
+      const { id } = lastRequest();
+      for (const token of chunks) emit({ type: 'token', id, token });
+      emit({ type: 'complete', id, text: reply, aborted: false });
+
+      expect((await answer).source).toBe('instant-knowledge');
+      expect(shown.length).toBeGreaterThan(0);
+      expect(shown.filter((text) => text.includes(detail))).toEqual([]);
+    }
+  });
+
+  it('streams a grounded answer completely, however it is split', async () => {
+    const reply = 'Hearth (2026) is built with Rust, Axum and SQLx. It uses ChaCha20-Poly1305.';
+    const { client, emit, lastRequest } = await readyClient();
+    let streamed = '';
+    const answer = client.ask('Tell me about Hearth', { onToken: (token) => (streamed += token) });
+    const { id } = lastRequest();
+    for (const token of reply) emit({ type: 'token', id, token });
+    emit({ type: 'complete', id, text: reply, aborted: false });
+    expect(await answer).toMatchObject({ source: 'slm', text: reply });
+    expect(streamed).toBe(reply);
+  });
+
+  it('does not accept numbers that only the instructions contain', async () => {
+    // The system prompt asks for "1 to 3 short sentences".
+    const answer = await askModel('Tell me about Hearth', 'Hearth took 3 years.');
+    expect(answer.source).toBe('instant-knowledge');
+  });
 });
 
 describe('retrieval robustness', () => {

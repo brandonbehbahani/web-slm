@@ -1,4 +1,5 @@
 import { createWebSLM, type WebSLMClient } from './client';
+import { limitQuestion, MAX_QUESTION_LENGTH } from './fallback';
 import { BRANDON_PORTFOLIO_KNOWLEDGE } from './knowledge/portfolio';
 import { createLink, renderMarkdown, type LinkFilter } from './markdown';
 import { describeDownloadSize, formatBytes } from './models';
@@ -86,6 +87,7 @@ function describeModel(state: SLMStateSnapshot): string {
     case 'generating':
       return 'The model runs on your device.';
     case 'error':
+      if (state.blocked) return `${state.blocked.message} Instant answers still work.`;
       return `Model failed to load. Instant answers still work. (${state.error ?? 'Unknown error'})`;
     case 'fallback-only':
       return 'The local model is unavailable here. Instant answers still work.';
@@ -94,6 +96,11 @@ function describeModel(state: SLMStateSnapshot): string {
 
 function describeSource({ source, device }: AskResponse): string {
   return source === 'slm' ? `Local SLM · ${DEVICE_LABEL[device]}` : 'Instant Knowledge';
+}
+
+/** A stopped answer is partial or empty, so a preview that is already on screen is kept. */
+function withPreview(answer: AskResponse, preview: AskResponse | null): AskResponse {
+  return answer.aborted && preview ? { ...preview, aborted: true } : answer;
 }
 
 function formatLatency(ms: number): string {
@@ -153,7 +160,11 @@ function mount(options: WebSLMWidgetOptions = {}): WebSLMWidgetHandle {
     chips.append(chip);
   }
 
-  const input = element('textarea', 'input', { rows: 1, placeholder: 'Ask a question…' });
+  const input = element('textarea', 'input', {
+    rows: 1,
+    placeholder: 'Ask a question…',
+    maxLength: MAX_QUESTION_LENGTH,
+  });
   input.setAttribute('aria-label', 'Your question');
   const submitButton = element('button', 'submit', { type: 'submit' });
   const composer = element('form', 'composer');
@@ -226,7 +237,7 @@ function mount(options: WebSLMWidgetOptions = {}): WebSLMWidgetHandle {
   }
 
   async function ask(question: string): Promise<void> {
-    const trimmed = question.trim();
+    const trimmed = limitQuestion(question.trim());
     if (!trimmed) return;
     open();
     chips.hidden = true;
@@ -238,11 +249,21 @@ function mount(options: WebSLMWidgetOptions = {}): WebSLMWidgetHandle {
     activeAnswers += 1;
     renderBusy();
 
+    let preview: AskResponse | null = null;
     try {
-      const response = await client.ask(trimmed, {
-        onToken: (_token, textSoFar) =>
-          updateLog(() => body.replaceChildren(renderMarkdown(textSoFar, isKnownUrl))),
+      const answer = await client.ask(trimmed, {
+        onPreview: (instant) => {
+          preview = instant;
+          const note = element('p', 'refining', { textContent: 'Refining with local model…' });
+          updateLog(() => body.replaceChildren(renderMarkdown(instant.text), note));
+        },
+        onToken: (_token, textSoFar) => {
+          // A complete preview is worth more than half a sentence, so it stays until the end.
+          if (preview) return;
+          updateLog(() => body.replaceChildren(renderMarkdown(textSoFar, isKnownUrl)));
+        },
       });
+      const response = withPreview(answer, preview);
       updateLog(() => {
         const allowLink = response.source === 'slm' ? isKnownUrl : undefined;
         body.replaceChildren(renderMarkdown(response.text, allowLink));
@@ -279,7 +300,7 @@ function mount(options: WebSLMWidgetOptions = {}): WebSLMWidgetHandle {
       'fallback-only': null,
     }[state.status];
     modelButton.hidden = action === null;
-    modelButton.textContent = action;
+    modelButton.textContent = state.blocked ? 'Load anyway' : action;
 
     const percent = state.progress?.percent ?? 0;
     progressBar.hidden = state.status !== 'downloading' && state.status !== 'paused';
@@ -288,8 +309,13 @@ function mount(options: WebSLMWidgetOptions = {}): WebSLMWidgetHandle {
   }
 
   function onModelButton(): void {
-    if (client.getStatus().status === 'downloading') client.pausePreload();
-    else client.preload().catch(() => {}); // Failures are shown through the state.
+    const { status, blocked } = client.getStatus();
+    if (status === 'downloading') {
+      client.pausePreload();
+      return;
+    }
+    // Pressing "Load anyway" accepts the limit. Failures are shown through the state.
+    client.preload({ ignoreLimits: blocked !== null }).catch(() => {});
   }
 
   // -- Open and close -------------------------------------------------------

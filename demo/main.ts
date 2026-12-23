@@ -99,7 +99,13 @@ function renderState(state: SLMStateSnapshot): void {
   progressText.textContent = describeProgress(state);
 
   loadButton.textContent =
-    status === 'paused' ? 'Resume' : status === 'error' ? 'Retry' : 'Load Local SLM';
+    state.blocked
+      ? 'Load anyway'
+      : status === 'paused'
+        ? 'Resume'
+        : status === 'error'
+          ? 'Retry'
+          : 'Load Local SLM';
   loadButton.disabled = !['idle', 'paused', 'error'].includes(status);
   pauseButton.disabled = status !== 'downloading';
 
@@ -121,10 +127,12 @@ function mountWidget(): void {
 }
 
 async function renderCapabilities(): Promise<void> {
-  const { webgpu, shaderF16, wasm } = await detectCapabilities();
+  const { webgpu, softwareGpuDetected, shaderF16, wasm } = await detectCapabilities();
   byId('webgpu', HTMLElement).textContent = webgpu
     ? `Available${shaderF16 ? ', with shader-f16' : ', without shader-f16'}`
-    : 'Not available';
+    : softwareGpuDetected
+      ? 'Software renderer only, not used'
+      : 'Not available';
   byId('wasm', HTMLElement).textContent = wasm ? 'Available' : 'Not available';
 }
 
@@ -149,7 +157,8 @@ idleToggle.addEventListener('change', () => {
   if (idleToggle.checked && widget.client.getStatus().status === 'idle') mountWidget();
 });
 loadButton.addEventListener('click', () => {
-  widget.client.preload().catch(() => {}); // Failures are shown through the state.
+  const ignoreLimits = widget.client.getStatus().blocked !== null;
+  widget.client.preload({ ignoreLimits }).catch(() => {}); // Failures are shown through the state.
 });
 pauseButton.addEventListener('click', () => widget.client.pausePreload());
 clearButton.addEventListener('click', async () => {

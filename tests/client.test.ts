@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createWebSLM, type WebSLMClient } from '../src/client';
+import { answerFromKnowledge } from '../src/fallback';
+import { BRANDON_PORTFOLIO_KNOWLEDGE } from '../src/knowledge/portfolio';
 import type { SLMStatus, WebSLMConfig, WorkerEvent, WorkerLike, WorkerRequest } from '../src/types';
 
 class MockWorker implements WorkerLike {
@@ -284,6 +286,20 @@ describe('ask', () => {
     expect(status(client)).toBe('ready');
   });
 
+  it('settles once when the last chunk triggers an abort', async () => {
+    const { client, worker } = await setupReady();
+    const answer = client.ask('Tell me about Hearth', {
+      onToken: (_token, text) => {
+        if (text.includes('2026')) client.abort();
+      },
+    });
+    const { id } = worker.last('generate');
+    worker.emit({ type: 'token', id, token: 'Since 2026' });
+    worker.emit({ type: 'complete', id, text: 'Since 2026', aborted: false });
+    expect(await answer).toMatchObject({ text: 'Since 2026', aborted: true });
+    expect(status(client)).toBe('ready');
+  });
+
   it('supports AbortSignal', async () => {
     const { client, worker } = await setupReady();
     const controller = new AbortController();
@@ -351,6 +367,128 @@ describe('ask', () => {
     worker.crash('boom');
     expect((await answer).source).toBe('instant-knowledge');
     expect(client.getStatus()).toMatchObject({ status: 'error', device: 'fallback' });
+  });
+});
+
+describe('instant preview', () => {
+  const question = 'Tell me about Hearth';
+
+  async function askWithPreview() {
+    vi.useFakeTimers();
+    const context = await setupReady();
+    const onPreview = vi.fn();
+    const onToken = vi.fn();
+    const answer = context.client.ask(question, { onPreview, onToken });
+    const { id } = context.worker.last('generate');
+    return { ...context, worker: context.worker, onPreview, onToken, answer, id };
+  }
+
+  it('shows the pack answer when the model is slow, then resolves with the model answer', async () => {
+    const { worker, onPreview, onToken, answer, id } = await askWithPreview();
+    vi.advanceTimersByTime(399);
+    expect(onPreview).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(onPreview).toHaveBeenCalledOnce();
+    expect(onPreview.mock.calls[0]?.[0]).toMatchObject({
+      source: 'instant-knowledge',
+      text: answerFromKnowledge(BRANDON_PORTFOLIO_KNOWLEDGE, question).text,
+    });
+    expect(onToken).not.toHaveBeenCalled();
+
+    worker.emit({ type: 'complete', id, text: 'Hearth is a server.', aborted: false });
+    expect(await answer).toMatchObject({ source: 'slm', text: 'Hearth is a server.' });
+    vi.runAllTimers();
+    expect(onPreview).toHaveBeenCalledOnce();
+  });
+
+  it('is skipped when checked text arrives in time', async () => {
+    const { client, worker, onPreview, id } = await askWithPreview();
+    worker.emit({ type: 'token', id, token: 'Hearth ' });
+    vi.runAllTimers();
+    expect(onPreview).not.toHaveBeenCalled();
+    client.abort();
+  });
+
+  it('still appears when the first text is held back', async () => {
+    const { client, worker, onPreview, id } = await askWithPreview();
+    worker.emit({ type: 'token', id, token: 'https://evil.test ' });
+    vi.advanceTimersByTime(400);
+    expect(onPreview).toHaveBeenCalledOnce();
+    client.abort();
+  });
+
+  it('does not appear after an abort', async () => {
+    const { client, onPreview, answer } = await askWithPreview();
+    client.abort();
+    vi.runAllTimers();
+    expect((await answer).aborted).toBe(true);
+    expect(onPreview).not.toHaveBeenCalled();
+  });
+
+  it('is never used for instant answers', async () => {
+    vi.useFakeTimers();
+    const onPreview = vi.fn();
+    await setup().client.ask(question, { onPreview });
+    vi.runAllTimers();
+    expect(onPreview).not.toHaveBeenCalled();
+  });
+});
+
+describe('device limits', () => {
+  const PHONE = { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) Mobile/15E148' };
+
+  it('does not load on a phone unless told to', async () => {
+    vi.stubGlobal('navigator', PHONE);
+    const context = setup();
+    const { client, workers } = context;
+    await expect(client.preload()).rejects.toThrow('memory');
+    expect(client.getStatus()).toMatchObject({ status: 'error', blocked: { reason: 'low-memory' } });
+    expect(workers).toHaveLength(0);
+    expect((await client.ask('Tell me about Hearth')).source).toBe('instant-knowledge');
+
+    void client.preload({ ignoreLimits: true });
+    expect(context.worker.sent).toMatchObject([{ type: 'preload', ignoreLimits: true }]);
+    expect(client.getStatus()).toMatchObject({ status: 'downloading', blocked: null });
+  });
+
+  it('does not preload on idle on a phone', () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('navigator', PHONE);
+    const { workers } = setup({ preloadOnIdle: true });
+    vi.runAllTimers();
+    expect(workers).toHaveLength(0);
+  });
+
+  it('passes on a storage limit found by the worker', async () => {
+    const context = setup();
+    const loading = context.client.preload();
+    const blocked = { reason: 'insufficient-storage', message: 'Too little space' } as const;
+    context.worker.emit({ type: 'load-error', message: blocked.message, blocked });
+    await expect(loading).rejects.toThrow('Too little space');
+    expect(context.client.getStatus()).toMatchObject({ status: 'error', blocked });
+
+    void context.client.preload();
+    expect(context.client.getStatus().blocked).toBeNull();
+  });
+});
+
+describe('metrics', () => {
+  const metrics = { promptTokens: 300, outputTokens: 12, ttftMs: 900, tokensPerSecond: 8 };
+
+  it('are returned with a model answer', async () => {
+    const { client, worker } = await setupReady();
+    const answer = client.ask('Tell me about Hearth');
+    const { id } = worker.last('generate');
+    worker.emit({ type: 'complete', id, text: 'A server.', aborted: false, metrics });
+    expect((await answer).metrics).toEqual(metrics);
+  });
+
+  it('are left out when the pack answers instead', async () => {
+    const { client, worker } = await setupReady();
+    const answer = client.ask('Tell me about Hearth');
+    const { id } = worker.last('generate');
+    worker.emit({ type: 'complete', id, text: 'It has 9000 users.', aborted: false, metrics });
+    expect((await answer).metrics).toBeUndefined();
   });
 });
 

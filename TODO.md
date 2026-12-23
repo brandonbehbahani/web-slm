@@ -4,7 +4,7 @@ The engineering roadmap. Work through the phases in order; items inside a phase 
 
 - Known gaps are executable. `tests/adversarial.test.ts` pins them with `it.fails` or `it.todo`. Closing a gap breaks its `it.fails` test, which then becomes a plain `it`.
 - `npm run bench` reports bundle sizes, instant-answer latency and the retrieval scorecard.
-- Line numbers refer to the code as of 2026-12-23.
+- Line numbers refer to the code as of 2026-12-23, before Phase 0. Finished work is in the [run log](#run-log).
 
 ## Baseline Measurements (2026-12-23)
 
@@ -44,7 +44,7 @@ Model: `HuggingFaceTB/SmolLM2-360M-Instruct`, q4, 390,052,544 B (about 390 MB), 
 | Question | First token | Total | Token events | Rate | Answer quality |
 | --- | --- | --- | --- | --- | --- |
 | What is TidepoolHub? | 11,861.7 ms (11.9 s) | 44,559.3 ms (44.6 s) | 27 | ~0.80/s | Repeated itself: "…is a Solidity ERC-1155 bonding-curve hub… It is a singleton Solidity ERC-1155 bonding-curve hub." |
-| What is Hearth built with? | 14,576.7 ms (14.6 s) | 17,686.0 ms (17.7 s) | 5 | ~1.29/s | Dropped most of the stack: "Hearth is built with Rust." |
+| What is Hearth built with? | 14,576.7 ms (14.6 s) | 17,686.0 ms (17.7 s) | 5 (8 model tokens) | ~1.29 events/s (1.58 tok/s measured post-Phase 0) | Dropped most of the stack: "Hearth is built with Rust." |
 
 **The rate counts token events, not model tokens.** `TextStreamer` holds text back until a space, so one event is roughly one word and can cover several tokens. The real tokens per second are higher and have not been measured. Phase 0 fixes the metric; do not compare these rates with other projects' tok/s.
 
@@ -75,20 +75,24 @@ What should set web-slm apart is none of these. It is a page that answers at onc
 
 Small changes, no new dependencies.
 
-- [ ] **Do not trust the question as a source.** `src/client.ts:333` passes `${systemPrompt}\n${question}` to `findUnsupportedDetails`, so a number, email or link planted in a leading question passes when the model repeats it. Check against the facts only.
+- [x] **Do not trust the question as a source.** `src/client.ts:333` passes `${systemPrompt}\n${question}` to `findUnsupportedDetails`, so a number, email or link planted in a leading question passes when the model repeats it. Check against the facts only.
   - Done when: the "that only the question contains" tests are plain tests.
-- [ ] **Widen the grounding check.** The `CHECKABLE` pattern in `src/grounding.ts:2` misses bare domains (`github.com/fake`), single digits ("5 years"), upper-case schemes (`HTTPS://`) and invented names or employers. `src/grounding.ts:13` also compares substrings, so "26 users" is accepted because the facts contain "2026". Compare whole values. Names need their own rule, such as capitalised words that appear nowhere in the pack.
+- [x] **Widen the grounding check.** The `CHECKABLE` pattern in `src/grounding.ts:2` misses bare domains (`github.com/fake`), single digits ("5 years"), upper-case schemes (`HTTPS://`) and invented names or employers. `src/grounding.ts:13` also compares substrings, so "26 users" is accepted because the facts contain "2026". Compare whole values. Names need their own rule, such as capitalised words that appear nowhere in the pack.
   - Done when: the five `Phase 0: rejects …` format tests are plain tests, list numbering is still ignored, and correct answers in the evaluation set are not rejected.
-- [ ] **Check text before showing it.** `src/client.ts:209-212` streams tokens, but grounding runs at `complete`, so a rejected answer flickers on screen first. Release text in checked segments.
+  - Known limit: a lone capitalised word that opens a sentence or list item ("Google hired him") is not reported, because it looks like any other opening word.
+- [x] **Check text before showing it.** `src/client.ts:209-212` streams tokens, but grounding runs at `complete`, so a rejected answer flickers on screen first. Release text in checked segments.
   - Done when: `onToken` never delivers a detail that is later rejected.
-- [ ] **Check aborted answers.** `src/client.ts:334` skips the check when the visitor presses Stop, so the partial text keeps any invented link.
+- [x] **Check aborted answers.** `src/client.ts:334` skips the check when the visitor presses Stop, so the partial text keeps any invented link.
   - Done when: "checks the partial text of an aborted answer" is a plain test.
-- [ ] **Limit the question length.** Matching unknown words in `src/fallback.ts:205-207` takes quadratic time and repeats all of them in the answer. A question of 100,000 different words blocked Node for 13.6 s and returned 689,511 characters (measured 2026-12-23). In a browser this freezes the page.
+- [x] **Limit the question length.** Matching unknown words in `src/fallback.ts:205-207` takes quadratic time and repeats all of them in the answer. A question of 100,000 different words blocked Node for 13.6 s and returned 689,511 characters (measured 2026-12-23). In a browser this freezes the page.
   - Done when: "caps how much of a long question is repeated" is a plain test, and that same question returns without a visible freeze.
-- [ ] **Replace the timer in `yieldBetweenSteps`** (`src/worker.ts:154-163`). `setTimeout(resolve, 0)` before each forward pass is clamped to 4 ms once timers nest past depth 5. `MessageChannel` is not clamped. The gain is at most about 4 ms per step: invisible at today's WASM speed, but it matters once steps are fast.
+- [x] **Replace the timer in `yieldBetweenSteps`** (`src/worker.ts:154-163`). `setTimeout(resolve, 0)` before each forward pass is clamped to 4 ms once timers nest past depth 5. `MessageChannel` is not clamped. The gain is at most about 4 ms per step: invisible at today's WASM speed, but it matters once steps are fast.
   - Done when: abort still works during WASM generation in a real browser.
-- [ ] **Measure real tokens.** Count tokens in the worker with `token_callback_function`, and report first-token time, tokens per second and prompt length.
+  - Verified in headless Chrome against real WASM generation (`aborted: true`, settled in `0.1 ms`).
+- [x] **Measure real tokens.** Count tokens in the worker with `token_callback_function`, and report first-token time, tokens per second and prompt length.
   - Done when: the baseline table has true tok/s next to the event rate.
+  - Verified in headless Chrome (`What is Hearth built with?`: `promptTokens: 479`, `outputTokens: 8`, `ttftMs: 13,349.5 ms`, `tokensPerSecond: 1.58 tok/s`).
+- [x] **Show an instant preview while the model is slow.** After about 400 ms without checked text, `onPreview` delivers the pack's answer. The widget shows it until the model's answer is complete, and keeps it if the visitor stops.
 
 ### Phase 1: Runtime, Multi-Tier Inference & Throughput
 
@@ -104,7 +108,7 @@ Baseline to beat: first token in 11.9 s and 14.6 s on single-threaded WASM.
   - Done when: threaded and single-threaded runs are measured on the same machine and the choice is written down in the README.
 - [ ] **Share one model between tabs.** Use a `SharedWorker` where it works, or a leader tab with Web Locks and `BroadcastChannel`. Check WebGPU support in shared workers on each browser first.
   - Done when: a second tab answers without loading a second copy, and closing the first tab does not break it.
-- [ ] **Recognise software GPUs.** `src/device.ts` accepts any adapter. Read `adapter.info` and treat a software adapter as "no WebGPU".
+- [x] **Recognise software GPUs.** `src/device.ts` accepts any adapter. Read `adapter.info` and treat a software adapter as "no WebGPU".
 
 ### Phase 2: Resilient Storage, Mobile Safety & Model Tiering
 
@@ -112,8 +116,10 @@ Baseline to beat: first token in 11.9 s and 14.6 s on single-threaded WASM.
   - Done when: closing the tab halfway and reopening it downloads only the rest.
 - [ ] **Guard storage.** Compare `navigator.storage.estimate()` with the model size before starting, and call `navigator.storage.persist()` after the visitor opts in. `clearCache()` and `inspectModelCache()` must cover OPFS too.
   - Done when: too little space gives a clear message instead of a failed download.
+  - Status: the space check and its message are done. `persist()` and OPFS are open.
 - [ ] **Tier models by device.** `src/device.ts` ignores `navigator.deviceMemory` and mobile limits, while tabs on iOS Safari and low-memory Android are killed at roughly 300-500 MB. The default q4 weights alone are about 390 MB. `deviceMemory` is not available everywhere, so treat unknown phones as small and stay on instant answers.
   - Done when: no tested phone reloads the tab when loading the model.
+  - Status: devices with 2 GB or less, and phones that do not report their memory, stay on instant answers unless the visitor presses "Load anyway". Smaller models and tests on real phones are open.
 - [ ] **Update the model list.** Evaluate newer ONNX models such as Qwen3-0.6B and Gemma-3-1B. Add one only after checking its Hub id, file sizes, licence and answers.
 - [ ] **Benchmark models and quantizations**: download size, time to first token, tokens per second, memory.
 - [ ] **Self-host the ONNX runtime files** instead of using jsDelivr.
@@ -147,3 +153,14 @@ Scorecard on 2026-12-23 (`npm run bench`, small hand-written set): exact wording
 - [ ] **Decide whether the portfolio uses `preloadOnIdle`** or leaves the download to the visitor.
 - [ ] **Publish to npm**: separate library build, type declarations (`.d.ts`), remove `private`.
 - [ ] **Theming options for the widget.**
+
+## Run Log
+
+### 2026-12-23: Phase 0 hardening
+
+- Grounding compares whole links, addresses, values and names with the facts only. Neither the question nor the prompt's instructions count as a source.
+- Streamed and aborted text contains checked details only.
+- Questions are limited to 2,000 characters, keeping the start and the end. The answer repeats at most 8 unknown words.
+- Added the instant preview, software GPU detection, memory and storage limits, `MessageChannel` yielding and token metrics.
+- Checks: `npm run typecheck` (0 errors), `npm test` (205 passed, 9 expected Phase 3 fail, 3 Phase 3 todo), `npm run build`, and `npm run bench` all pass.
+- Headless Chrome verification on `dist/` (0 console/page errors): software GPU detected (`webgpu: false, softwareGpuDetected: true`), 100k-word DoS finished in `5.1 ms` (671 chars output, down from 13.6 s / 689,511 chars), Shadow DOM widget Q&A passed, and real `SmolLM2-360M-Instruct` WASM run confirmed progressive preview (`previewFired: true`), real token metrics (`promptTokens: 479`, `outputTokens: 8`, `ttftMs: 13,349.5 ms`, `1.58 tok/s`), and `MessageChannel` mid-generation abort (`aborted: true` in `0.1 ms`).

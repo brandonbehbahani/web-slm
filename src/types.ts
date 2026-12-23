@@ -105,6 +105,22 @@ export interface SLMStateSnapshot {
   modelId: string;
   progress: SLMProgress | null;
   error: string | null;
+  /** Set while a device limit, and not a failure, keeps the model from loading. */
+  blocked: LoadBlock | null;
+}
+
+/** Why a load was refused. `preload({ ignoreLimits: true })` loads the model anyway. */
+export interface LoadBlock {
+  reason: 'low-memory' | 'insufficient-storage';
+  message: string;
+  /** Storage only: space needed, including headroom, and space the browser reports as free. */
+  requiredBytes?: number;
+  availableBytes?: number;
+}
+
+export interface PreloadOptions {
+  /** Skip the memory and storage checks, for example after the visitor confirmed. */
+  ignoreLimits?: boolean;
 }
 
 export type SLMStateListener = (state: SLMStateSnapshot) => void;
@@ -116,9 +132,19 @@ export type SLMStateListener = (state: SLMStateSnapshot) => void;
 export type AnswerSource = 'slm' | 'instant-knowledge';
 
 export interface AskOptions {
-  /** Called per streamed chunk. Instant answers arrive as a single chunk. */
+  /**
+   * Called per streamed chunk, after its details were checked against the facts. Chunks can
+   * therefore arrive later and larger than the model wrote them. Instant answers arrive as a
+   * single chunk.
+   */
   onToken?: (token: string, textSoFar: string) => void;
-  /** Aborting resolves the pending answer with the text generated so far. */
+  /**
+   * Called at most once with the knowledge pack's answer, when the model has not produced any
+   * checked text after about 400 ms. Show it until the promise resolves. Never called for
+   * instant answers.
+   */
+  onPreview?: (preview: AskResponse) => void;
+  /** Aborting resolves the pending answer with the checked text generated so far. */
   signal?: AbortSignal;
   maxNewTokens?: number;
   /** Skip the SLM and answer from the knowledge pack. */
@@ -137,6 +163,19 @@ export interface AskResponse {
   aborted?: boolean;
   /** Set when the SLM failed, or its answer was rejected, and the knowledge pack answered instead. */
   fallbackReason?: string;
+  /** Set for complete SLM answers. */
+  metrics?: GenerationMetrics;
+}
+
+/** Measured in the worker, in model tokens. */
+export interface GenerationMetrics {
+  promptTokens: number;
+  /** Includes the token that ends the answer. */
+  outputTokens: number;
+  /** From the start of generation to the first token. Null when there was none. */
+  ttftMs: number | null;
+  /** Rate after the first token. Null with fewer than two tokens. */
+  tokensPerSecond: number | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -144,7 +183,7 @@ export interface AskResponse {
 // ---------------------------------------------------------------------------
 
 export type WorkerRequest =
-  | { type: 'init' | 'preload'; modelId: string }
+  | { type: 'init' | 'preload'; modelId: string; ignoreLimits?: boolean }
   | { type: 'pause' }
   | { type: 'resume' }
   | {
@@ -163,9 +202,9 @@ export type WorkerEvent =
   /** Downloads are finished and the runtime session is being created. */
   | { type: 'loading' }
   | { type: 'ready'; modelId: string; device: Exclude<SLMDevice, 'fallback'>; dtype: SLMDtype }
-  | { type: 'load-error'; message: string }
+  | { type: 'load-error'; message: string; blocked?: LoadBlock }
   | { type: 'token'; id: string; token: string }
-  | { type: 'complete'; id: string; text: string; aborted: boolean }
+  | { type: 'complete'; id: string; text: string; aborted: boolean; metrics?: GenerationMetrics }
   | { type: 'generate-error'; id: string; message: string }
   | { type: 'cache-cleared'; id: string; error?: string };
 
