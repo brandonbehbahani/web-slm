@@ -1,7 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { checkStorage, estimateFreeStorage } from '../src/cache';
 import { checkMemory, detectCapabilities, getWasmThreads, planLoadTargets } from '../src/device';
-import { DEFAULT_MODEL_ID, getDownloadBytes } from '../src/models';
+import {
+  DEFAULT_MODEL_ID,
+  describeDownloadSize,
+  getDefaultModelId,
+  getDownloadBytes,
+  getWasmDtype,
+  recommendModel,
+  SUPPORTED_MODELS,
+  weightFileSuffix,
+} from '../src/models';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -24,7 +33,7 @@ describe('detectCapabilities', () => {
     stubAdapter(adapter);
     const capabilities = await detectCapabilities();
     expect(capabilities).toMatchObject({ webgpu: false, softwareGpuDetected: true, shaderF16: false });
-    expect(planLoadTargets(capabilities)).toEqual([{ device: 'wasm', dtype: 'q4' }]);
+    expect(planLoadTargets(capabilities, 'int8')).toEqual([{ device: 'wasm', dtype: 'int8' }]);
   });
 
   it.each([
@@ -85,6 +94,87 @@ describe('checkMemory', () => {
   ])('allows %s', (_name, navigator) => {
     vi.stubGlobal('navigator', navigator);
     expect(checkMemory()).toBeNull();
+  });
+});
+
+describe('model catalog', () => {
+  it('has one complete entry per tier', () => {
+    expect(SUPPORTED_MODELS.map(({ tier }) => tier)).toEqual([
+      'compact',
+      'balanced',
+      'quality',
+      'desktop-gpu',
+    ]);
+    for (const model of SUPPORTED_MODELS) {
+      expect(model.license).toBe('Apache-2.0');
+      expect(model.recommendedFor).not.toBe('');
+      expect(model.bytes.q4f16).toBeLessThan(model.bytes.q4);
+    }
+  });
+
+  it('names the files the way Transformers.js does', () => {
+    expect(weightFileSuffix('int8')).toBe('/model_int8.onnx');
+    expect(weightFileSuffix('q8')).toBe('/model_quantized.onnx');
+    expect(weightFileSuffix('q4f16')).toBe('/model_q4f16.onnx');
+  });
+
+  it('uses q4 on WASM for models it does not know', () => {
+    expect(getWasmDtype('someone/unknown-model')).toBe('q4');
+    expect(describeDownloadSize('someone/unknown-model')).toBeNull();
+    expect(describeDownloadSize(DEFAULT_MODEL_ID)).toBe('273–388 MB');
+  });
+
+  it('checks the memory a model needs', () => {
+    vi.stubGlobal('navigator', { deviceMemory: 4 });
+    expect(checkMemory(4)).toBeNull();
+    expect(checkMemory(8)).toMatchObject({ reason: 'low-memory' });
+  });
+});
+
+describe('recommendModel', () => {
+  const GPU = { webgpu: true, shaderF16: true, wasm: true };
+  const NO_GPU = { webgpu: false, shaderF16: false, wasm: true };
+
+  it.each([
+    ['desktop with WebGPU', { ...GPU, mobile: false, memoryGb: 8 }, 'desktop-gpu', 'webgpu', 'q4f16', false],
+    ['desktop with WebGPU, unknown memory', { ...GPU, mobile: false, memoryGb: null }, 'balanced', 'webgpu', 'q4f16', false],
+    ['desktop without shader-f16', { ...GPU, shaderF16: false, mobile: false, memoryGb: 8 }, 'balanced', 'webgpu', 'q4', false],
+    ['desktop on WASM', { ...NO_GPU, mobile: false, memoryGb: 8 }, 'balanced', 'wasm', getWasmDtype(DEFAULT_MODEL_ID), false],
+    ['phone with 4 GB', { ...GPU, mobile: true, memoryGb: 4 }, 'compact', 'webgpu', 'q4f16', false],
+    ['phone with 8 GB', { ...GPU, mobile: true, memoryGb: 8 }, 'balanced', 'webgpu', 'q4f16', false],
+    ['phone with 2 GB', { ...NO_GPU, mobile: true, memoryGb: 2 }, 'compact', 'wasm', getWasmDtype(SUPPORTED_MODELS[0]?.id ?? ''), true],
+    ['phone of unknown size', { ...GPU, mobile: true, memoryGb: null }, 'compact', 'webgpu', 'q4f16', true],
+    ['desktop with 2 GB', { ...NO_GPU, mobile: false, memoryGb: 2 }, 'compact', 'wasm', getWasmDtype(SUPPORTED_MODELS[0]?.id ?? ''), true],
+  ])('%s', (_name, capabilities, tier, device, dtype, instantOnly) => {
+    expect(recommendModel(capabilities)).toMatchObject({
+      model: { tier },
+      target: { device, dtype },
+      instantOnly,
+    });
+  });
+
+  it('treats a software GPU as WASM', async () => {
+    const requestAdapter = async () => ({
+      features: new Set(['shader-f16']),
+      info: { architecture: 'swiftshader' },
+    });
+    vi.stubGlobal('navigator', { gpu: { requestAdapter }, deviceMemory: 8 });
+    expect(recommendModel(await detectCapabilities())).toMatchObject({
+      model: { id: DEFAULT_MODEL_ID },
+      target: { device: 'wasm' },
+    });
+  });
+
+  it('has no target where nothing can run', () => {
+    const nothing = { webgpu: false, shaderF16: false, wasm: false, mobile: false, memoryGb: 8 };
+    expect(recommendModel(nothing).target).toBeNull();
+  });
+
+  it('never makes a larger download the default', () => {
+    expect(getDefaultModelId({ mobile: false, memoryGb: 32 })).toBe(DEFAULT_MODEL_ID);
+    expect(getDefaultModelId({ mobile: false, memoryGb: null })).toBe(DEFAULT_MODEL_ID);
+    expect(getDefaultModelId({ mobile: true, memoryGb: 4 })).toContain('135M');
+    expect(getDefaultModelId({ mobile: true, memoryGb: null })).toContain('135M');
   });
 });
 

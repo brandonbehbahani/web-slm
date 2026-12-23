@@ -17,7 +17,7 @@ A small language model (SLM) that runs in your visitor's browser, with a chat wi
 │        │ ask()                             │      │  Transformers.js v4       │
 │        ▼                                   │      │  WebGPU (q4f16 or q4)     │
 │ WebSLMClient ──► retrieveKnowledge(pack)   │      │   └─ falls back to        │
-│        │                                   │      │  WASM (q4)                │
+│        │                                   │      │  WASM (int8)              │
 │        ├─ model not ready,                 │      │                           │
 │        │  no match, or exact entry         │      │                           │
 │        │    └─► answerFromKnowledge()      │      │                           │
@@ -28,7 +28,7 @@ A small language model (SLM) that runs in your visitor's browser, with a chat wi
 │             └─ details checked vs. facts   │      │                           │
 └────────────────────────────────────────────┘      └─────────────┬─────────────┘
                                                                   │ model files
-                                                    Hugging Face Hub ─► Cache API
+                                                    Hugging Face Hub ─► OPFS
 ```
 
 The client prefers the first tier that is ready:
@@ -127,17 +127,17 @@ second.source; // 'slm'
 | Method | |
 | --- | --- |
 | `preload(options?)` | Downloads and starts the model. Rejects if it cannot load, or if the device has too little memory or storage; `ignoreLimits: true` loads it anyway. `downloadBuiltInAI: true` lets Chrome download its own model instead. |
-| `pausePreload()` / `resumePreload()` | Pauses and continues the download. |
+| `pausePreload()` / `resumePreload()` | Pauses and continues the download. It also continues after a closed tab or a lost connection, see [Storage](#storage). |
 | `ask(question, options?)` | Options: `onToken`, `onPreview`, `signal`, `maxNewTokens`, `instantOnly`. |
 | `abort()` | Stops the current answer, which resolves with the checked part of the text. |
 | `getStatus()` / `subscribe(listener)` | Current state, and changes to it. |
-| `clearCache()` | Deletes downloaded model files. |
+| `clearCache()` | Deletes downloaded model files, also unfinished ones. |
 | `destroy()` | Stops the worker and releases everything. |
 
 | Configuration | Default | |
 | --- | --- | --- |
 | `knowledge` | Brandon's portfolio | Your own `KnowledgePack` |
-| `modelId` | `HuggingFaceTB/SmolLM2-360M-Instruct` | Any ONNX instruct model with q4 and q4f16 weights |
+| `modelId` | `HuggingFaceTB/SmolLM2-360M-Instruct`, or 135M on phones and small devices | Any ONNX instruct model with q4 and q4f16 weights |
 | `preloadOnIdle` | `false` | Download when the page is idle |
 | `respectSaveData` | `true` | Skip the idle download when data saver is on |
 | `topK` | `2` | Most knowledge entries given to the model |
@@ -166,18 +166,34 @@ This uses Web Locks and a `BroadcastChannel`, not a `SharedWorker`: shared worke
 
 ### Repeated prompts
 
-The worker keeps the attention states (KV cache) of the last prompt. A question about the same entry only has to process the part that differs, and starts much sooner; see [Performance](#performance). Questions about other entries only share the fixed instructions.
+The worker keeps the attention states (KV cache) of the last prompt. A question about the same entry only has to process the part that differs, and starts much sooner; see [Performance](#performance). Questions about other entries only share the fixed instructions. With `int8` weights, an answer can be worded differently depending on what was reused, because the rounding depends on the tokens that are processed together.
 
 ### Device limits
 
 The model is not loaded on devices with 2 GB of memory or less, on phones and tablets that do not report their memory, or when the browser has too little free storage. The state then has `blocked` set, the widget offers **Load anyway**, and instant answers keep working. Software-rendered WebGPU is treated as no WebGPU.
 
+Without a `modelId`, phones and tablets with less than 8 GB, and computers that report less than 4 GB, get the 135M model. No phone has been tested yet.
+
+### Storage
+
+Weights are written to the browser's private file system (OPFS) while they arrive. If the tab closes or the connection breaks, the next `preload()` only downloads the rest. Where OPFS is missing, for example in some private windows, complete files go to the Cache API and interrupted downloads start over.
+
+`preload()` also calls `navigator.storage.persist()`, so that the browser does not evict the model. Firefox asks the visitor. An idle preload never does this. `inspectModelCache()` returns `backend`, `persisted`, `bytes`, `partialBytes` and `modelIds`.
+
 ## Models
 
-| Model | WebGPU with shader-f16 (q4f16) | Otherwise (q4) |
-| --- | --- | --- |
-| `HuggingFaceTB/SmolLM2-360M-Instruct` | 273 MB | 388 MB |
-| `onnx-community/Qwen2.5-0.5B-Instruct` | 483 MB | 786 MB |
+| Model | Tier | Memory | WebGPU with shader-f16 (q4f16) | WASM (int8) | WebGPU without it (q4) |
+| --- | --- | --- | --- | --- | --- |
+| `HuggingFaceTB/SmolLM2-135M-Instruct` | `compact` | 2 GB | 118 MB | 137 MB | 182 MB |
+| `HuggingFaceTB/SmolLM2-360M-Instruct` (default) | `balanced` | 4 GB | 273 MB | 365 MB | 388 MB |
+| `onnx-community/Qwen2.5-0.5B-Instruct` | `quality` | 4 GB | 483 MB | 512 MB | 786 MB |
+| `onnx-community/Qwen3-0.6B-ONNX` | `desktop-gpu` | 8 GB | 570 MB | 618 MB | 919 MB |
+
+All are licensed under Apache 2.0. `recommendModel(await detectCapabilities())` suggests one for the device; the SDK never picks a larger one than the default by itself.
+
+- **135M makes more false statements** than the others. In our test it said that Brandon does not know Rust or Solidity, which the accuracy check cannot catch. Prefer instant answers where that matters.
+- **Qwen3** gave the best answers in the same test. web-slm turns its thinking mode off.
+- These answers were checked on WASM with `int8`. The `q4f16` files have not been run on a real GPU.
 
 ## Accuracy
 
@@ -191,9 +207,9 @@ A wrong statement made of ordinary words can still get through, and so can an in
 
 ## Privacy and offline use
 
-Questions and answers stay in the browser. Tabs of your site that share a model exchange them directly, without a server. Loading the model fetches files from the Hugging Face Hub and the ONNX runtime from jsDelivr, so those services see an ordinary download request.
+Questions and answers stay in the browser. Tabs of your site that share a model exchange them directly, without a server. Loading the model fetches files from the Hugging Face Hub, which sees an ordinary download request. Everything else, including the ONNX runtime, comes from your own site.
 
-Instant answers need no network. Model weights are kept in the browser's Cache API, but this project does not yet make the page itself or the runtime available offline.
+Instant answers and a downloaded model need no network. The demo also works offline after one visit: its Service Worker stores the page and the ONNX runtime, about 27 MB. The widget does not register one on your site. To do the same for a page that is served from the directory of `sw.js`, call `registerOffline()`; for other pages, add the files in `dist/` to your own Service Worker.
 
 ## Performance
 
@@ -201,14 +217,15 @@ WebGPU is strongly recommended. Expect to wait for a WASM answer to begin, in pa
 
 ### Threads for WASM
 
-WASM uses one thread unless the page is cross-origin isolated. Then it uses up to four. Measured on 2026-12-23 on the same machine (8 vCPU Linux, headless Chrome 157, SmolLM2-360M q4), single runs:
+WASM uses one thread unless the page is cross-origin isolated. Then it uses up to four. Measured on 2026-12-23 on the same machine (8 vCPU Linux, headless Chrome 157, SmolLM2-360M int8), single runs:
 
 | | One thread | Isolated, 4 threads |
 | --- | --- | --- |
-| First question, 479 prompt tokens: first token | 23.4 s | 9.6 s |
-| Follow-up on the same entry, 293 of 320 tokens reused: first token | 2.3 s | 0.9 s |
-| Same question again, 478 of 479 tokens reused: first token | 1.0 s | 0.3 s |
-| Tokens per second after that | 1.1–1.2 | 3.5–3.8 |
+| First question, 479 prompt tokens: first token | 17.8 s | 8.5 s |
+| Follow-up on the same entry, 293 of 320 tokens reused: first token | 1.3 s | 0.7 s |
+| Tokens per second after that | 5.8–6.3 | 10.0–11.5 |
+
+With q4, which was the default before, one thread needed 23.0 s for the first question and wrote 1.2 tokens per second.
 
 To turn it on, serve the page **and** the files in `dist/` with these headers:
 

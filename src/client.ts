@@ -1,11 +1,12 @@
 import { createBuiltInAIWorker } from './builtin';
 import { clearModelCache } from './cache';
-import { checkMemory, detectBuiltInAI, getLanguageModel } from './device';
+import { checkMemory, detectBuiltInAI, getDeviceClass, getLanguageModel } from './device';
 import { answerFromKnowledge, limitQuestion, retrieveKnowledge, toCitation } from './fallback';
 import { createGroundingCheck } from './grounding';
 import { BRANDON_PORTFOLIO_KNOWLEDGE, buildSystemPrompt, formatFacts } from './knowledge/portfolio';
-import { DEFAULT_MODEL_ID } from './models';
+import { getDefaultModelId, getModelInfo } from './models';
 import { canShareAcrossTabs, createTabSharedWorker } from './multitab';
+import { requestPersistence } from './storage';
 import type {
   AskOptions,
   AskResponse,
@@ -24,8 +25,8 @@ import type {
 
 export interface WebSLMClient {
   /**
-   * Downloads and starts the model. Resolves when it is ready and rejects when it
-   * cannot load. Calling it again joins the load in progress, resumes a paused one,
+   * Downloads and starts the model, and asks the browser to keep it. Resolves when it is ready
+   * and rejects when it cannot load. An interrupted download continues where it stopped. Calling it again joins the load in progress, resumes a paused one,
    * or retries after an error. An explicit call is honoured even with data saver on.
    * Rejects without downloading, and sets `blocked` in the state, on devices with too little
    * memory or storage. `ignoreLimits` skips that check. Where Chrome's built-in model is ready,
@@ -47,7 +48,7 @@ export interface WebSLMClient {
   getStatus(): SLMStateSnapshot;
   /** Calls the listener now and on every change. Returns the unsubscribe function. */
   subscribe(listener: SLMStateListener): () => void;
-  /** Deletes downloaded model files. A model already in memory keeps working. */
+  /** Deletes downloaded model files, also unfinished ones. A model already in memory keeps working. */
   clearCache(): Promise<void>;
   destroy(): void;
 }
@@ -118,7 +119,7 @@ function onIdle(callback: () => void): () => void {
 
 export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
   const knowledge = config.knowledge ?? BRANDON_PORTFOLIO_KNOWLEDGE;
-  const modelId = config.modelId ?? DEFAULT_MODEL_ID;
+  const modelId = config.modelId ?? getDefaultModelId(getDeviceClass());
   const topK = config.topK ?? DEFAULT_TOP_K;
   const defaultMaxNewTokens = config.maxNewTokens ?? DEFAULT_MAX_NEW_TOKENS;
   const workersSupported = Boolean(config.workerFactory) || typeof Worker !== 'undefined';
@@ -145,6 +146,8 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
   let isProbing = false;
   let load: Deferred<void> | null = null;
   let loadIgnoresLimits = false;
+  /** Somebody asked for the model, as opposed to an idle preload. */
+  let loadIsOptIn = false;
   let pending: PendingAnswer | null = null;
   let cancelIdle: (() => void) | null = null;
   let nextId = 0;
@@ -317,7 +320,7 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
   }
 
   function startModelWorker(): void {
-    const lowMemory = loadIgnoresLimits ? null : checkMemory();
+    const lowMemory = loadIgnoresLimits ? null : checkMemory(getModelInfo(modelId)?.minRamGb);
     if (lowMemory) {
       failLoad(lowMemory.message, lowMemory);
       return;
@@ -329,6 +332,8 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
       return;
     }
     setState({ status: 'downloading', progress: null, error: null, blocked: null });
+    // Not awaited: the answer changes nothing about the download, and Firefox asks the visitor.
+    if (loadIsOptIn) void requestPersistence();
     send({ type: 'preload', modelId, ...(loadIgnoresLimits ? { ignoreLimits: true } : {}) });
   }
 
@@ -350,14 +355,22 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
     else if (load) startModelWorker();
   }
 
-  async function preload({
-    ignoreLimits = false,
-    downloadBuiltInAI = false,
-  }: PreloadOptions = {}): Promise<void> {
+  function preload(options: PreloadOptions = {}): Promise<void> {
+    return startLoad(options, true);
+  }
+
+  async function startLoad(
+    { ignoreLimits = false, downloadBuiltInAI = false }: PreloadOptions,
+    isOptIn: boolean,
+  ): Promise<void> {
     assertAlive();
     cancelIdlePreload();
     if (isModelReady()) return;
     if (load) {
+      if (isOptIn && !loadIsOptIn) {
+        loadIsOptIn = true;
+        if (worker && !usesBuiltInAI) void requestPersistence();
+      }
       if (state.status === 'paused') {
         send({ type: 'resume' });
         setState({ status: 'downloading' });
@@ -376,6 +389,7 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
     const current = defer<void>();
     load = current;
     loadIgnoresLimits = ignoreLimits;
+    loadIsOptIn = isOptIn;
     if (canDownloadBuiltInAI) startBuiltInAI(true);
     // The answer decides what to load. `probeBuiltInAI` continues from there.
     else if (isProbing || usesBuiltInAI) setState({ status: 'loading', error: null, blocked: null });
@@ -385,7 +399,7 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
 
   /** Failures are reported through the state, so nobody has to handle the promise. */
   function preloadInBackground(): void {
-    preload().catch(() => {});
+    startLoad({}, false).catch(() => {});
   }
 
   function pausePreload(): void {

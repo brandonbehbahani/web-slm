@@ -84,7 +84,11 @@ export type BuiltInAIStatus = 'available' | 'downloadable' | 'downloading' | 'un
 /** `leader` runs the model for all tabs, `follower` uses the leader's. */
 export type TabRole = 'leader' | 'follower' | 'standalone';
 
-export type SLMDtype = 'q4f16' | 'q4';
+/**
+ * Names Transformers.js gives to the weight files: `q4f16` is `model_q4f16.onnx`, `q4` is
+ * `model_q4.onnx`, `int8` is `model_int8.onnx` and `q8` is `model_quantized.onnx`.
+ */
+export type SLMDtype = 'q4f16' | 'q4' | 'int8' | 'q8';
 
 export type SLMStatus =
   | 'idle'
@@ -253,7 +257,10 @@ export interface WorkerLike {
 export interface WebSLMConfig {
   /** Facts that ground every answer. Defaults to Brandon's portfolio pack. */
   knowledge?: KnowledgePack;
-  /** Hugging Face model id with ONNX weights. */
+  /**
+   * Hugging Face model id with ONNX weights. Defaults to SmolLM2 360M, and to the smaller 135M on
+   * phones, tablets and devices with little memory.
+   */
   modelId?: string;
   /** Start downloading the model once the page is idle. Default `false`. */
   preloadOnIdle?: boolean;

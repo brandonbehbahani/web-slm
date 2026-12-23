@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getRuntimePaths } from '../src/ort';
 import type { WorkerEvent, WorkerRequest } from '../src/types';
+import { createFakeCaches, createFakeOpfs } from './opfs';
 
 /**
  * Runs the real worker with a stand-in for Transformers.js. Its "model" answers "A server." and
@@ -26,13 +28,15 @@ const fake = vi.hoisted(() => {
   const state = {
     env: { remoteHost: 'https://huggingface.co/', backends: { onnx: { wasm: {} } } } as {
       remoteHost: string;
-      cacheKey?: string;
+      customCache?: { match(url: string): Promise<Response | undefined> };
+      useWasmCache?: boolean;
       fetch?: typeof fetch;
-      backends: { onnx: { wasm: { numThreads?: number } } };
+      backends: { onnx: { wasm: { numThreads?: number; wasmPaths?: Record<string, string> } } };
     },
     /** Cached tokens per run, or null when it was given no cache. */
     runs: [] as (number | null)[],
     stateName: 'past_key_values.0.key',
+    templateOptions: {},
     failsWithReuse: false,
     failsAlways: false,
     dispose: vi.fn(async () => {}),
@@ -67,7 +71,8 @@ vi.mock('@huggingface/transformers', () => {
     AutoTokenizer: {
       from_pretrained: async () => ({
         // One token per character.
-        apply_chat_template: (messages: { content: string }[]) => {
+        apply_chat_template: (messages: { content: string }[], options: object) => {
+          state.templateOptions = options;
           const text = messages.map(({ content }) => content).join('\n');
           const data = BigInt64Array.from([...text], (letter) => BigInt(letter.charCodeAt(0)));
           return { input_ids: new Tensor('int64', data, [1, data.length]) };
@@ -159,14 +164,82 @@ describe('downloads', () => {
   it('go through the gate that pausing closes, but only for model files', async () => {
     const network = vi.fn(async () => new Response('weights'));
     await start({ fetch: network });
-    expect(fake.state.env.cacheKey).toBe('transformers-cache');
     send({ type: 'pause' });
     const paused = fake.state.env.fetch?.('https://huggingface.co/model.onnx');
-    await fake.state.env.fetch?.('https://cdn.jsdelivr.net/runtime.wasm');
+    await fake.state.env.fetch?.('https://example.com/runtime.wasm');
     expect(network).toHaveBeenCalledOnce();
     send({ type: 'resume' });
     expect(await (await paused)?.text()).toBe('weights');
   });
+});
+
+describe('storage', () => {
+  const WEIGHTS = 'https://huggingface.co/acme/tiny/resolve/main/onnx/model_q4.onnx';
+
+  it('keeps weights in OPFS and serves them from there', async () => {
+    const opfs = createFakeOpfs();
+    const network = vi.fn(
+      async () => new Response('weights', { headers: { 'content-length': '7', etag: '"v1"' } }),
+    );
+    await start({
+      fetch: network,
+      caches: createFakeCaches(),
+      navigator: { storage: { getDirectory: opfs.getDirectory } },
+    });
+    const { env } = fake.state;
+    expect(await env.customCache?.match(WEIGHTS)).toBeUndefined();
+    const response = await env.fetch?.(WEIGHTS);
+    // Pausing also writes down how much has arrived.
+    send({ type: 'pause' });
+    send({ type: 'resume' });
+    expect(await response?.text()).toBe('weights');
+    expect([...opfs.files.keys()]).toEqual([encodeURIComponent(WEIGHTS)]);
+    expect(await (await env.customCache?.match(WEIGHTS))?.text()).toBe('weights');
+    expect(network).toHaveBeenCalledOnce();
+  });
+
+  it('leaves requests for the size of a file alone', async () => {
+    const opfs = createFakeOpfs();
+    const network = vi.fn(async () => new Response('w', { status: 206 }));
+    await start({ fetch: network, navigator: { storage: { getDirectory: opfs.getDirectory } } });
+    const init = { headers: { Range: 'bytes=0-0' } };
+    expect((await fake.state.env.fetch?.(WEIGHTS, init))?.status).toBe(206);
+    expect(network).toHaveBeenCalledWith(WEIGHTS, init);
+    expect(opfs.files.size).toBe(0);
+  });
+});
+
+describe('ONNX Runtime files', () => {
+  const CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.0.0/dist/ort-wasm-simd-threaded';
+
+  it.each([
+    ['asyncify', `${CDN}.asyncify`, /ort-wasm-simd-threaded\.asyncify\.(mjs|wasm)/],
+    ['the variant for older Safari', CDN, /ort-wasm-simd-threaded\.(mjs|wasm)/],
+  ])('come from this site: %s', async (_name, prefix, expected) => {
+    fake.state.env.backends.onnx.wasm = {
+      wasmPaths: { mjs: `${prefix}.mjs`, wasm: `${prefix}.wasm` },
+    };
+    await start();
+    const { wasmPaths } = fake.state.env.backends.onnx.wasm;
+    for (const path of [wasmPaths?.mjs, wasmPaths?.wasm]) {
+      expect(path).toMatch(expected);
+      expect(path).not.toContain('://');
+    }
+    // Otherwise Transformers.js would store a second copy next to the models.
+    expect(fake.state.env.useWasmCache).toBe(false);
+  });
+
+  it('default to asyncify when nothing is set', () => {
+    expect(getRuntimePaths(undefined).wasm).toContain('asyncify');
+    expect(getRuntimePaths('/somewhere/').mjs).toContain('asyncify');
+  });
+});
+
+it('asks models that can think to answer right away', async () => {
+  await start();
+  await load();
+  await ask('Hearth is a server.', 'What?');
+  expect(fake.state.templateOptions).toMatchObject({ enable_thinking: false });
 });
 
 describe('KV cache', () => {

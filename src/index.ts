@@ -12,13 +12,24 @@ export {
   estimateFreeStorage,
   inspectModelCache,
   type ModelCacheInfo,
+  type StorageBackend,
 } from './cache';
 export {
   checkMemory,
   detectBuiltInAI,
   detectCapabilities,
+  getDeviceClass,
   getWasmThreads,
   type DeviceCapabilities,
 } from './device';
-export { DEFAULT_MODEL_ID, SUPPORTED_MODELS, type ModelInfo } from './models';
+export {
+  DEFAULT_MODEL_ID,
+  getDefaultModelId,
+  recommendModel,
+  SUPPORTED_MODELS,
+  type ModelInfo,
+  type ModelRecommendation,
+  type ModelTier,
+} from './models';
+export { registerOffline, type OfflineStatus } from './offline';
 export type * from './types';

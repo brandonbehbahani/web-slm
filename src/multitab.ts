@@ -4,7 +4,7 @@ import type { TabRole, WorkerEvent, WorkerLike, WorkerRequest } from './types';
  * Lets the tabs of one origin share a single model. The tab that holds a Web Lock is the leader
  * and runs the real worker; the others send it their requests over a `BroadcastChannel`. The
  * browser releases the lock when the leader closes or crashes, and the next tab in line takes
- * over, loading the weights from the Cache API.
+ * over, loading the weights from storage.
  *
  * A `SharedWorker` would be simpler, but it has no WebGPU in several browsers and is missing in
  * Chrome on Android. A leader tab keeps the dedicated worker, and with it WebGPU, everywhere.

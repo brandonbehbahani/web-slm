@@ -11,11 +11,14 @@ import {
   type PreTrainedTokenizer,
   type ProgressInfo,
 } from '@huggingface/transformers';
-import { checkStorage, clearModelCache, MODEL_CACHE_NAME } from './cache';
+import { checkStorage, clearModelCache, modelCache } from './cache';
 import { detectCapabilities, getWasmThreads, planLoadTargets, type LoadTarget } from './device';
 import { createPrefixCache, type KVData, type ReusedPrefix } from './kvcache';
 import { createTokenMeter } from './metrics';
+import { getWasmDtype } from './models';
+import { getRuntimePaths } from './ort';
 import { buildUserPrompt } from './prompt';
+import { fetchThroughStorage, isWeightFile, saveDownloads } from './storage';
 import type { LoadBlock, WorkerEvent, WorkerRequest } from './types';
 import { yieldToMessages } from './yield';
 
@@ -25,10 +28,15 @@ import { yieldToMessages } from './yield';
  */
 
 env.allowLocalModels = false;
-env.useBrowserCache = true;
-env.cacheKey = MODEL_CACHE_NAME;
-// Set explicitly: the runtime's own default uses only half of the cores.
-if (env.backends.onnx.wasm) env.backends.onnx.wasm.numThreads = getWasmThreads();
+env.useCustomCache = true;
+env.customCache = modelCache;
+// Hashed files on our own origin are the job of the HTTP cache and the Service Worker.
+env.useWasmCache = false;
+if (env.backends.onnx.wasm) {
+  // Set explicitly: the runtime's own default uses only half of the cores.
+  env.backends.onnx.wasm.numThreads = getWasmThreads();
+  env.backends.onnx.wasm.wasmPaths = getRuntimePaths(env.backends.onnx.wasm.wasmPaths);
+}
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 const post = (event: WorkerEvent): void => scope.postMessage(event);
@@ -42,7 +50,8 @@ const messageOf = (error: unknown): string =>
 /**
  * Transformers.js has no pause API, so model responses are read through a gate.
  * While it is closed nothing reads the body and backpressure stalls the transfer.
- * Bytes already received stay in memory and resuming continues where it stopped.
+ * Resuming continues where it stopped. Weights are also written to disk as they arrive, so they
+ * survive a connection that breaks or a tab that closes meanwhile.
  */
 const downloadGate = {
   opened: Promise.resolve(),
@@ -64,7 +73,11 @@ env.fetch = async (input, init) => {
   if (!String(input).startsWith(env.remoteHost)) return fetch(input, init);
 
   await downloadGate.opened;
-  const response = await fetch(input, init);
+  // Transformers.js asks for single bytes to learn the size of a file. Those are not downloads.
+  const isDownload = isWeightFile(String(input)) && !new Headers(init?.headers).has('range');
+  const response = isDownload
+    ? await fetchThroughStorage(String(input), init, (...request) => fetch(...request))
+    : await fetch(input, init);
   if (!response.ok || !response.body) return response;
 
   const reader = response.body.getReader();
@@ -92,7 +105,6 @@ env.fetch = async (input, init) => {
 // ---------------------------------------------------------------------------
 
 const PROGRESS_INTERVAL_MS = 100;
-const isWeights = (file: string): boolean => /\.onnx(_data(_\d+)?)?$/.test(file);
 
 /** Combines per-file download events into one throttled progress figure. */
 function createProgressTracker() {
@@ -109,7 +121,7 @@ function createProgressTracker() {
     for (const [name, size] of files) {
       loaded += size.loaded;
       total += size.total;
-      if (isWeights(name)) {
+      if (isWeightFile(name)) {
         weightsLoaded += size.loaded;
         weightsTotal += size.total;
       }
@@ -124,7 +136,7 @@ function createProgressTracker() {
     },
     onProgress(info: ProgressInfo): void {
       if (info.status === 'initiate') {
-        if (isWeights(info.file)) pendingWeights.add(info.file);
+        if (isWeightFile(info.file)) pendingWeights.add(info.file);
       } else if (info.status === 'progress') {
         files.set(info.file, { loaded: info.loaded, total: info.total });
         const now = performance.now();
@@ -200,7 +212,7 @@ async function load(modelId: string, ignoreLimits: boolean): Promise<void> {
     prefixCache.reset();
   }
   if (!loaded) {
-    const targets = planLoadTargets(await detectCapabilities());
+    const targets = planLoadTargets(await detectCapabilities(), getWasmDtype(modelId));
     if (targets.length === 0) throw new Error('This browser supports neither WebGPU nor WebAssembly.');
 
     for (const [index, target] of targets.entries()) {
@@ -238,6 +250,13 @@ function handleLoad(modelId: string, ignoreLimits: boolean): void {
 // ---------------------------------------------------------------------------
 
 type GenerateRequest = Extract<WorkerRequest, { type: 'generate' }>;
+
+/**
+ * `enable_thinking` is read by the chat template of Qwen3, which would otherwise think out loud
+ * before it answers. Other templates ignore it. Unknown options go to the template, but the types
+ * do not list them, so they are only accepted from a variable.
+ */
+const TEMPLATE_OPTIONS = { add_generation_prompt: true, truncation: true, enable_thinking: false };
 
 const stopper = new InterruptableStoppingCriteria();
 const queuedIds = new Set<string>();
@@ -315,7 +334,7 @@ async function generate(request: GenerateRequest): Promise<void> {
         { role: 'system', content: request.systemPrompt },
         { role: 'user', content: buildUserPrompt(request.question) },
       ],
-      { add_generation_prompt: true, truncation: true },
+      TEMPLATE_OPTIONS,
     ) as { input_ids: Tensor; attention_mask: Tensor };
     const ids = prompt.input_ids.data as BigInt64Array;
     meter.addPrompt(ids.length);
@@ -368,6 +387,7 @@ scope.addEventListener('message', ({ data }: MessageEvent<WorkerRequest>) => {
       break;
     case 'pause':
       downloadGate.pause();
+      void saveDownloads();
       break;
     case 'resume':
       downloadGate.resume();

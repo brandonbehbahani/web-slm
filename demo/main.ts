@@ -1,16 +1,21 @@
 import {
   BRANDON_PORTFOLIO_KNOWLEDGE,
   createWebSLM,
-  DEFAULT_MODEL_ID,
   detectCapabilities,
+  getDefaultModelId,
+  getDeviceClass,
   inspectModelCache,
+  recommendModel,
+  registerOffline,
   SUPPORTED_MODELS,
   WebSLMWidget,
   type AskResponse,
   type BuiltInAIStatus,
+  type OfflineStatus,
   type SLMDevice,
   type SLMStateSnapshot,
   type SLMStatus,
+  type StorageBackend,
   type TabRole,
   type WebSLMClient,
   type WebSLMWidgetHandle,
@@ -68,6 +73,19 @@ const TAB_ROLE_LABEL: Record<TabRole, string> = {
   standalone: 'Standalone',
 };
 
+const BACKEND_LABEL: Record<StorageBackend, string> = {
+  opfs: 'OPFS',
+  'cache-api': 'Cache API',
+  none: 'Not available',
+};
+
+const OFFLINE_LABEL: Record<OfflineStatus, string> = {
+  unsupported: 'Service Worker not available',
+  installing: 'Storing the page and the runtime…',
+  ready: 'Ready, Service Worker active',
+  failed: 'Not ready, the Service Worker could not be installed',
+};
+
 function byId<T extends HTMLElement>(id: string, type: new () => T): T {
   const node = document.getElementById(id);
   if (!(node instanceof type)) throw new Error(`Missing #${id}`);
@@ -77,6 +95,8 @@ function byId<T extends HTMLElement>(id: string, type: new () => T): T {
 const statusText = byId('status', HTMLElement);
 const deviceText = byId('device', HTMLElement);
 const cacheText = byId('cache', HTMLElement);
+const partialText = byId('partial', HTMLElement);
+const offlineText = byId('offline', HTMLElement);
 const progress = byId('progress', HTMLProgressElement);
 const progressText = byId('progress-text', HTMLElement);
 const modelSelect = byId('model', HTMLSelectElement);
@@ -98,9 +118,11 @@ async function refreshCache(): Promise<void> {
   try {
     const cache = await inspectModelCache(modelId);
     if (modelId !== modelSelect.value) return;
-    if (!cache.available) cacheText.textContent = 'Cache API unavailable';
-    else if (cache.files === 0) cacheText.textContent = 'Empty';
-    else cacheText.textContent = `${cache.files} files, ${formatBytes(cache.bytes)}`;
+    const { files, bytes, partialBytes, persisted, backend } = cache;
+    cacheText.textContent = files ? `${files} files, ${formatBytes(bytes)}` : 'None';
+    partialText.textContent = partialBytes ? `${formatBytes(partialBytes)}, can be resumed` : 'None';
+    const kept = persisted === null ? '' : persisted ? ', persisted' : ', best-effort';
+    byId('storage', HTMLElement).textContent = `${BACKEND_LABEL[backend]}${cache.available ? kept : ''}`;
   } catch (error) {
     cacheText.textContent = `Unreadable (${error instanceof Error ? error.message : String(error)})`;
   }
@@ -200,8 +222,13 @@ function mountWidget(): void {
 }
 
 async function renderCapabilities(): Promise<void> {
+  const capabilities = await detectCapabilities();
   const { webgpu, softwareGpuDetected, shaderF16, wasm, wasmThreads, crossOriginIsolated, builtInAI } =
-    await detectCapabilities();
+    capabilities;
+  const { model, target, instantOnly } = recommendModel(capabilities);
+  byId('recommended', HTMLElement).textContent = instantOnly
+    ? `Instant answers, or ${model.label} (${model.tier})`
+    : `${model.label} (${model.tier}${target ? `, ${target.dtype} on ${DEVICE_LABEL[target.device]}` : ''})`;
   byId('webgpu', HTMLElement).textContent = webgpu
     ? `Available${shaderF16 ? ', with shader-f16' : ', without shader-f16'}`
     : softwareGpuDetected
@@ -217,9 +244,11 @@ async function renderCapabilities(): Promise<void> {
 }
 
 for (const model of SUPPORTED_MODELS) {
-  modelSelect.add(new Option(`${model.label} (${describeDownloadSize(model.id)})`, model.id));
+  modelSelect.add(
+    new Option(`${model.label}, ${model.tier} (${describeDownloadSize(model.id)})`, model.id),
+  );
 }
-modelSelect.value = DEFAULT_MODEL_ID;
+modelSelect.value = getDefaultModelId(getDeviceClass());
 
 for (const question of QUESTIONS) {
   const button = document.createElement('button');
@@ -273,6 +302,11 @@ copyButton.addEventListener('click', async () => {
 
 mountWidget();
 void renderCapabilities();
+if (import.meta.env.PROD) {
+  void registerOffline((status) => (offlineText.textContent = OFFLINE_LABEL[status]));
+} else {
+  offlineText.textContent = 'Only in the built demo';
+}
 console.info(
   `[web-slm] ${BRANDON_PORTFOLIO_KNOWLEDGE.entries.length} knowledge entries, pack ${BRANDON_PORTFOLIO_KNOWLEDGE.version}`,
 );

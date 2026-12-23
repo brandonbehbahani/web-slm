@@ -98,7 +98,7 @@ Small changes, no new dependencies.
 
 Baseline to beat: first token in 11.9 s and 14.6 s on single-threaded WASM.
 
-Result: beaten by threads (9.6 s) and by every follow-up question (0.3 to 2.3 s), but **not** by the first question on one thread, which got slower with v4 (13.5 s to 23.4 s). See "Win back single-threaded WASM speed" below.
+Result: beaten by threads (9.6 s) and by every follow-up question (0.3 to 2.3 s), but **not** by the first question on one thread, which got slower with v4 (13.5 s to 23.4 s) and is at 17.8 s with int8. See "Win back single-threaded WASM speed" below.
 
 - [x] **Move to Transformers.js v4.** The v3 line pulls in versions of `sharp` and `tar` that `npm audit` flags. They are used only in Node and are not part of the browser bundle. Check the cache bucket name in `src/cache.ts`, the `env.remoteHost` fetch gate and the `forward` patch, which all rely on v3 behaviour.
   - Done when: `npm audit` is clean, the worker is no larger than 219,996 B gzip, and a real-browser run gives equal or better answers.
@@ -116,24 +116,28 @@ Result: beaten by threads (9.6 s) and by every follow-up question (0.3 to 2.3 s)
   - Done when: a second tab answers without loading a second copy, and closing the first tab does not break it.
   - Decision: Web Locks and `BroadcastChannel`. `SharedWorker` has no WebGPU in several browsers and is missing in Chrome on Android.
 - [ ] **Win back single-threaded WASM speed.** ONNX Runtime 1.31, which v4 needs, runs q4 weights slower on the CPU than the 1.22 in v3: 24.1 s instead of 13.4 s for 480 prompt tokens, about 780 ms instead of 525 ms per token. 1.31.1 and 1.33.0-dev decode at the same speed. Graph optimization levels, the runtime without asyncify, and processing the prompt in chunks do not help. Probably [onnxruntime#33795](https://github.com/microsoft/onnxruntime/issues/33795): `MatMulNBits` has no WASM kernel.
-  - Lead: `model_quantized.onnx` (int8, 365 MB, smaller than q4) took 172 ms per token and 17.9 s for the prompt on the same runtime. Its answers have not been checked.
+  - Status: `int8` is now the default on WASM: 5.8 to 6.3 tok/s instead of 1.2, and better answers than q4, but the first question still takes 17.8 s. Numbers in the [run log](#run-log). Decoding is solved, the prompt is not.
+  - Lead: a shorter prompt, or processing the 63 fixed instruction tokens right after loading.
   - Done when: the first question on one thread starts within 13.5 s, with equal answers.
 - [x] **Recognise software GPUs.** `src/device.ts` accepts any adapter. Read `adapter.info` and treat a software adapter as "no WebGPU".
 
 ### Phase 2: Resilient Storage, Mobile Safety & Model Tiering
 
-- [ ] **Resume downloads after a dropped connection or closed tab** with HTTP Range requests. The gate in `src/worker.ts:36-78` only stalls a live response in memory, so pausing works only while the connection and tab stay open. Write chunks to OPFS, validate with the ETag before resuming, and check the final size.
+- [x] **Resume downloads after a dropped connection or closed tab** with HTTP Range requests. The gate in `src/worker.ts:36-78` only stalls a live response in memory, so pausing works only while the connection and tab stay open. Write chunks to OPFS, validate with the ETag before resuming, and check the final size.
   - Done when: closing the tab halfway and reopening it downloads only the rest.
-- [ ] **Guard storage.** Compare `navigator.storage.estimate()` with the model size before starting, and call `navigator.storage.persist()` after the visitor opts in. `clearCache()` and `inspectModelCache()` must cover OPFS too.
+  - Verified in Chrome by reloading halfway, against a local server and the real Hub, with identical SHA-256. The Hub's CDN ignores `If-Range`, so the ETag of every 206 is compared.
+- [x] **Guard storage.** Compare `navigator.storage.estimate()` with the model size before starting, and call `navigator.storage.persist()` after the visitor opts in. `clearCache()` and `inspectModelCache()` must cover OPFS too.
   - Done when: too little space gives a clear message instead of a failed download.
-  - Status: the space check and its message are done. `persist()` and OPFS are open.
+  - `persist()` is only called for an explicit `preload()`. Headless Chrome declines it, so a granted request has only been seen in unit tests.
 - [ ] **Tier models by device.** `src/device.ts` ignores `navigator.deviceMemory` and mobile limits, while tabs on iOS Safari and low-memory Android are killed at roughly 300-500 MB. The default q4 weights alone are about 390 MB. `deviceMemory` is not available everywhere, so treat unknown phones as small and stay on instant answers.
   - Done when: no tested phone reloads the tab when loading the model.
-  - Status: devices with 2 GB or less, and phones that do not report their memory, stay on instant answers unless the visitor presses "Load anyway". Smaller models and tests on real phones are open.
-- [ ] **Update the model list.** Evaluate newer ONNX models such as Qwen3-0.6B and Gemma-3-1B. Add one only after checking its Hub id, file sizes, licence and answers.
+  - Status: devices with 2 GB or less, and phones that do not report their memory, stay on instant answers unless the visitor presses "Load anyway". Phones with less than 8 GB get the 135M model by default. Tests on real phones are open.
+- [x] **Update the model list.** SmolLM2-135M and Qwen3-0.6B added, with ids, sizes, licences and answers checked. Gemma-3-1B has not been evaluated.
 - [ ] **Benchmark models and quantizations**: download size, time to first token, tokens per second, memory.
-- [ ] **Self-host the ONNX runtime files** instead of using jsDelivr.
-- [ ] **Work fully offline.** Cache the page and runtime with a Service Worker. Needs the self-hosted runtime.
+  - Status: speed measured for SmolLM2-360M, answers for all four models on WASM. Memory, and `q4f16` on a real GPU, are open.
+- [ ] **Make the 135M model safe enough for phones.** It denies skills that are in the facts, and the grounding check does not notice. Consider answering yes/no questions from the pack on that tier.
+- [x] **Self-host the ONNX runtime files** instead of using jsDelivr.
+- [x] **Work fully offline.** Cache the page and runtime with a Service Worker. Needs the self-hosted runtime.
   - Done when: after one visit, the demo loads and the model answers in airplane mode.
 
 ### Phase 3: Retrieval, Multi-Turn Memory & Evaluation Harness
@@ -196,3 +200,39 @@ Same machine as the baseline, headless Chrome 157, `dist/`, SmolLM2-360M q4 from
 - **Pause** held a real download at 5.2 MB, and resuming continued it.
 - **WebGPU** on SwiftShader, with the software GPU check disabled in a copy of the build: v4 loads and answers, and reused 105 of 106 tokens (first token 3.1 s instead of 20.9 s). No real GPU has been measured.
 - Checks: `npm run typecheck` (0 errors), `npm test` (281 passed, 9 expected Phase 3 fail, 3 Phase 3 todo), `npm run build`, `npm run bench` and `npm audit` pass. No console or page errors in any of the browser runs.
+
+### 2026-12-23: Phase 2 storage, offline and model tiers
+
+Same machine, headless Chrome 157, one thread unless noted. Single runs, no real GPU or phone.
+
+SmolLM2-360M on WASM. The same seven questions for each dtype; the first token of the first two is listed.
+
+| | q4 | q8 (`model_quantized`) | int8 (`model_int8`) | int8, final build | int8, final build, 4 threads |
+| --- | --- | --- | --- | --- | --- |
+| Download | 387,943,246 B | 364,564,671 B | 364,564,558 B | | |
+| Cold load, warm load | 27.9 s, 2.4 s | 27.7 s, 2.1 s | 25.6 s, 2.1 s | 24.6 s, 1.9 s | 25.1 s, 1.6 s |
+| First question, 479 tokens | 22.99 s | 17.52 s | 17.80 s | 17.79 s | 8.47 s |
+| Follow-up, 293 of 320 reused | 2.27 s | 1.32 s | 1.30 s | 1.31 s | 0.67 s |
+| Rate | 1.18–1.21 tok/s | 5.74–7.58 tok/s | 5.88–7.64 tok/s | 5.76–6.30 tok/s | 10.03–11.46 tok/s |
+| Passed the grounding check | 7 of 7 | 7 of 7 | 7 of 7 | 4 of 4 | 4 of 4 |
+| Wrong all the same | 1: "does not know Solidity" | 2: Solidity, availability | 0 | 0 | 0 |
+
+- **int8 is the WASM default.** The first three columns use the code from before this phase, which kept weights in the Cache API. q8 is as fast; its two mistakes did not repeat with 4 threads, so the difference in answers between q8 and int8 may be chance.
+- **int8 answers depend on what is reused.** The same question gave two different, both grounded, texts with and without reused tokens. With q4, reuse did not change the text (Phase 1).
+
+Twelve other questions, 4 threads, at most 80 to 120 tokens, so not comparable with the table:
+
+| Model | Passed the check | False statements that passed or were caught |
+| --- | --- | --- |
+| SmolLM2-135M int8 | 10 of 12 | Passed: knows neither Rust nor Solidity. Caught: "1 test" |
+| SmolLM2-135M q4 | 11 of 12 | Passed: the same, and "not available for hire", with long repetitions |
+| SmolLM2-360M q4 | 11 of 12 | Passed: knows neither Rust nor Solidity. Caught: "3 tests" |
+| SmolLM2-360M int8, q8 | 11 of 12 each | Caught: "3 tests" |
+| Qwen2.5-0.5B int8 | 9 of 12 | Caught: BreadCrumbMiami "developed by Google" |
+| Qwen3-0.6B int8 | 12 of 12 | None noticed. Needs `enable_thinking: false`, or `<think>` text is shown |
+
+- **Resume**, 137,147,867 B file, unmodified `dist/`: reloaded at 44.3 MB, continued with `bytes=41943040-`, paused, connection dropped, continued with `bytes=85327872-`, both 206. SHA-256 equal to the original. The next load used no network, and `clearCache()` emptied OPFS and the Cache API. The same against the real Hub, through its redirect and the CORS preflight.
+- **No CDN:** the browser-wide network log has no jsDelivr, unpkg or cdnjs. Only the site, the Hub, and Chrome's own Google services.
+- **Offline:** with the server stopped and DevTools offline, the demo reloaded, answered from the pack, loaded SmolLM2-360M from OPFS and answered with it (first token 10.8 s, 347 tokens).
+- **Sizes:** worker 564,096 B, 161,827 B gzip (before: 554,359 B, 158,716 B). SDK 61,567 B, 23,482 B gzip (before: 56,919 B, 21,750 B). `sw.js` 1,226 B. `dist/` now also has the runtime for Safari before 26 (14,264,838 B), which is only downloaded there. The Service Worker stores about 27.5 MB (6.9 MB gzip) on the first visit to the demo.
+- Checks: `npm run typecheck` (0 errors), `npm test` (360 passed, 9 expected Phase 3 fail, 3 Phase 3 todo), `npm run build`, `npm run bench` and `npm audit` (0 vulnerabilities) pass. No console or page errors in the browser runs.
