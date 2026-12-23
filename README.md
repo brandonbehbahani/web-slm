@@ -1,2 +1,179 @@
 # web-slm
-In-browser background Small Language Model (SLM) widget and SDK for webpages — Web Worker + WebGPU/WASM, zero backend required
+
+A small language model (SLM) that runs in your visitor's browser, with a chat widget to talk to it. There is no backend.
+
+- **Instant answers.** A local knowledge pack answers right away, before any model is downloaded.
+- **Local model.** A quantized instruct model can take over in a Web Worker, on WebGPU with automatic WASM fallback.
+- **Grounded.** The model only sees facts from the knowledge pack, and answers with details that are not in those facts are replaced.
+- **Isolated.** The widget lives in a Shadow DOM, so page and widget styles do not affect each other.
+
+## How it works
+
+```
+ Page (main thread)                                  Dedicated Web Worker
+┌────────────────────────────────────────────┐      ┌───────────────────────────┐
+│ WebSLMWidget (Shadow DOM)                  │      │ worker.ts                 │
+│        │ ask()                             │      │  Transformers.js v3       │
+│        ▼                                   │      │  WebGPU (q4f16 or q4)     │
+│ WebSLMClient ──► retrieveKnowledge(pack)   │      │   └─ falls back to        │
+│        │                                   │      │  WASM (q4)                │
+│        ├─ model not ready,                 │      │                           │
+│        │  no match, or exact entry         │      │                           │
+│        │    └─► answerFromKnowledge()      │      │                           │
+│        │         "Instant Knowledge"       │      │                           │
+│        │                                   │      │                           │
+│        └─ model ready ── facts + question ─┼─────►│  generate                 │
+│             "Local SLM"  ◄── tokens ───────┼──────│                           │
+│             └─ details checked vs. facts   │      │                           │
+└────────────────────────────────────────────┘      └─────────────┬─────────────┘
+                                                                  │ model files
+                                                    Hugging Face Hub ─► Cache API
+```
+
+## Quickstart
+
+Requires Node 22.12 or newer.
+
+```bash
+npm install
+npm run dev
+```
+
+Open the printed URL. Nothing is downloaded until you press **Load Local SLM**.
+
+## Embed the widget
+
+1. Run `npm run build`.
+2. Copy `dist/` to `/web-slm/` on your site.
+3. Add this before `</body>`:
+
+```html
+<script type="module">
+  import { WebSLMWidget } from '/web-slm/web-slm.js';
+
+  WebSLMWidget.mount({ preloadOnIdle: true });
+</script>
+```
+
+The files must be on the same origin as the page, because browsers refuse to start workers from another origin. If the worker cannot start, the widget keeps giving instant answers.
+
+`preloadOnIdle: true` downloads hundreds of megabytes without asking, except for visitors with data saver on. Safari and Firefox do not report data saver. Leave it off to let visitors opt in with the widget's **Load** button.
+
+### On brandonbehbahani.github.io
+
+The portfolio is a Next.js static export. Either:
+
+- copy `dist/` to `public/web-slm/` in the portfolio repository, or
+- publish this repository with GitHub Pages. It is then served from `https://brandonbehbahani.github.io/web-slm/`, which is the same origin.
+
+Then add the snippet above to the page.
+
+## Widget API
+
+```ts
+const widget = WebSLMWidget.mount(options);
+widget.open();
+widget.close();
+widget.toggle();
+widget.ask('Tell me about Hearth'); // opens the panel and asks
+widget.client;                      // the WebSLMClient
+widget.destroy();
+```
+
+`options` takes everything in the SDK configuration below, plus:
+
+| Option | Default | |
+| --- | --- | --- |
+| `position` | `'bottom-right'` | or `'bottom-left'` |
+| `title`, `launcherLabel`, `greeting` | from the pack | Text in the widget |
+| `suggestions` | from the pack | Starter prompts: `{ label, question }[]` |
+| `open` | `false` | Start with the panel open |
+| `container` | `document.body` | Where the widget is attached |
+| `client` | new client | Share an existing client |
+
+Enter sends, Shift+Enter adds a line, and Escape closes the panel.
+
+## SDK
+
+```ts
+import { createWebSLM } from './src/index';
+
+const slm = createWebSLM({ preloadOnIdle: false });
+
+slm.subscribe(({ status, device, progress }) => console.log(status, device, progress?.percent));
+
+// Instant answer: the model is not loaded yet.
+const first = await slm.ask('What AWS experience does Brandon have?');
+first.source; // 'instant-knowledge'
+
+await slm.preload();
+const second = await slm.ask('What AWS experience does Brandon have?', {
+  onToken: (token, textSoFar) => console.log(textSoFar),
+});
+second.source; // 'slm'
+```
+
+| Method | |
+| --- | --- |
+| `preload()` | Downloads and starts the model. Rejects if it cannot load. |
+| `pausePreload()` / `resumePreload()` | Pauses and continues the download. |
+| `ask(question, options?)` | Options: `onToken`, `signal`, `maxNewTokens`, `instantOnly`. |
+| `abort()` | Stops the current answer, which resolves with the partial text. |
+| `getStatus()` / `subscribe(listener)` | Current state, and changes to it. |
+| `clearCache()` | Deletes downloaded model files. |
+| `destroy()` | Stops the worker and releases everything. |
+
+| Configuration | Default | |
+| --- | --- | --- |
+| `knowledge` | Brandon's portfolio | Your own `KnowledgePack` |
+| `modelId` | `HuggingFaceTB/SmolLM2-360M-Instruct` | Any ONNX instruct model with q4 and q4f16 weights |
+| `preloadOnIdle` | `false` | Download when the page is idle |
+| `respectSaveData` | `true` | Skip the idle download when data saver is on |
+| `topK` | `2` | Most knowledge entries given to the model |
+| `maxNewTokens` | `220` | Longest model answer |
+| `workerFactory` | built-in worker | Supply your own worker, or a mock |
+
+The final `text` can differ from what was streamed: if generation fails or the answer is rejected, it is the knowledge pack's answer and `fallbackReason` says why.
+
+## Models
+
+| Model | WebGPU with shader-f16 (q4f16) | Otherwise (q4) |
+| --- | --- | --- |
+| `HuggingFaceTB/SmolLM2-360M-Instruct` | 273 MB | 388 MB |
+| `onnx-community/Qwen2.5-0.5B-Instruct` | 483 MB | 786 MB |
+
+## Accuracy
+
+Models this small make mistakes even with the right facts in front of them. These rules limit the damage:
+
+- Questions the pack does not cover never reach the model.
+- Entries marked `exact` (contact details, project and job lists) are always answered word for word from the pack.
+- A model answer with a URL, email, handle or number that is not in its facts is replaced by the pack's answer.
+
+A wrong statement made of ordinary words can still get through. Mark an entry `exact` when that is not acceptable.
+
+## Privacy and offline use
+
+Questions and answers stay on the page. Loading the model fetches files from the Hugging Face Hub and the ONNX runtime from jsDelivr, so those services see an ordinary download request.
+
+Instant answers need no network. Model weights are kept in the browser's Cache API, but this project does not yet make the page itself or the runtime available offline.
+
+## Performance
+
+WebGPU is strongly recommended. WASM uses a single thread unless the page is cross-origin isolated (COOP and COEP headers), which GitHub Pages cannot set. Expect to wait several seconds or more for a WASM answer to begin.
+
+## Development
+
+```bash
+npm run dev        # demo with hot reload
+npm run typecheck
+npm test
+npm run build      # dist/index.html and dist/web-slm.js
+npm run preview    # serve dist/
+```
+
+See [FEATURE_MAP.md](FEATURE_MAP.md) for the code layout, [TODO.md](TODO.md) for next steps and [AGENTS.md](AGENTS.md) for contributor rules.
+
+## License
+
+[MIT](LICENSE). The models have their own licenses on the Hugging Face Hub.

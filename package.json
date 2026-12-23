@@ -1,0 +1,47 @@
+{
+  "name": "web-slm",
+  "version": "0.1.0",
+  "description": "In-browser background Small Language Model (SLM) SDK and Shadow DOM chat widget. Web Worker + WebGPU/WASM, zero backend.",
+  "license": "MIT",
+  "author": "Brandon Behbahani",
+  "private": true,
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/brandonbehbahani/web-slm.git"
+  },
+  "keywords": [
+    "slm",
+    "llm",
+    "webgpu",
+    "wasm",
+    "web-worker",
+    "transformers.js",
+    "chat-widget",
+    "shadow-dom"
+  ],
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": "./dist/web-slm.js"
+  },
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@huggingface/transformers": "^3.8.1"
+  },
+  "devDependencies": {
+    "typescript": "^7.1.2",
+    "vite": "^8.4.5",
+    "vitest": "^5.1.2"
+  }
+}
