@@ -11,6 +11,8 @@ import type { KnowledgeEntry, KnowledgePack } from '../types';
 
 const PORTFOLIO_URL = 'https://brandonbehbahani.github.io/';
 const PORTFOLIO_LINK = { label: 'Portfolio', href: PORTFOLIO_URL };
+/** `links.live` of a case study. The path is relative to the site there. */
+const liveDemo = (path: string) => ({ label: 'Live demo', href: `${PORTFOLIO_URL}demos/${path}/` });
 
 const profileEntries: KnowledgeEntry[] = [
   {
@@ -345,7 +347,7 @@ const projectEntries: KnowledgeEntry[] = [
     ],
     aliases: ['hearth', 'tor messenger', 'tor', 'onion', 'encrypted messaging', 'rust project'],
     tags: ['rust', 'axum', 'tokio', 'sqlite', 'arti', 'encryption', 'messaging', 'chat', 'privacy', 'p2p', 'server'],
-    links: [{ label: 'Hearth repo', href: 'https://github.com/brandonbehbahani/hearth' }],
+    links: [{ label: 'Hearth repo', href: 'https://github.com/brandonbehbahani/hearth' }, liveDemo('hearth')],
   },
   {
     id: 'project-place-brush',
@@ -364,7 +366,7 @@ const projectEntries: KnowledgeEntry[] = [
     ],
     aliases: ['place brush', 'placebrush', 'map canvas', 'map painting', 'firebase project', 'full stack project'],
     tags: ['map', 'leaflet', 'firebase', 'firestore', 'geolocation', 'gps', 'pwa', 'stripe', 'tailwind', 'realtime'],
-    links: [PORTFOLIO_LINK],
+    links: [liveDemo('place-brush'), PORTFOLIO_LINK],
   },
   {
     id: 'project-mavindao',
@@ -403,6 +405,28 @@ const projectEntries: KnowledgeEntry[] = [
     aliases: ['breadcrumbmiami', 'breadcrumb miami', 'breadcrumb', 'bread crumb', 'android app', 'mobile app', 'android'],
     tags: ['java', 'gps', 'firebase', 'react', 'geofence', 'messaging', 'proximity', 'maps', 'mobile'],
     links: [{ label: 'BreadCrumbMiami repo', href: 'https://github.com/brandonbehbahani/BreadCrumbMiami' }],
+  },
+  // From portfolio pull request #4. Not in the overview above until that is merged, see TODO.md.
+  {
+    id: 'project-ideaforge',
+    category: 'project',
+    title: 'Idea Forge — Multi-Agent Idea Evolution Harness',
+    summary:
+      'Idea Forge (2026) is a Python harness that drafts ideas in parallel, judges and refines them over several generations, then expands the winner into an execution blueprint.',
+    details: [
+      'Agents draft candidates through different lenses, a judge scores them, and the strongest are refined or hybridized while a fresh-from-goal restart keeps the pool diverse',
+      'Judging covers novelty, feasibility, interestingness, clarity, and goal alignment, and a separate audit labels numbers as grounded or unverified',
+      'Provider-agnostic LLM layer with separate generation, judge, and refine roles: 8 providers plus custom endpoints',
+      'FastAPI Studio web UI that streams each stage over Server-Sent Events, alongside a Rich command-line interface',
+      'The live demo runs the Studio interface in the browser, with a sample replay that needs no API key',
+    ],
+    context: [
+      'Problem: a single LLM prompt tends to return one plausible, generic idea with no comparison against alternatives, no check on its claims, and no path from pitch to plan.',
+      'Stack: Python, FastAPI, Pydantic, Server-Sent Events, Multi-Provider LLMs, Rich CLI.',
+    ],
+    aliases: ['idea forge', 'ideaforge', 'idea evolution', 'multi-agent', 'ai project', 'ai agents', 'python project'],
+    tags: ['ai', 'agents', 'llm', 'python', 'fastapi', 'pydantic', 'studio', 'cli', 'blueprint'],
+    links: [liveDemo('ideaforge')],
   },
 ];
 

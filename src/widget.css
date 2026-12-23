@@ -4,6 +4,9 @@
  * Page styles can reach the host element and beat plain :host rules, but important :host
  * rules beat important page rules. Text styles are set on .root, which the page cannot
  * reach, and `all: initial` there stops anything the host element would pass down.
+ *
+ * Custom properties are the exception: `all` does not reset them. The page can therefore theme the
+ * widget with `--web-slm-*`, set on the host element or anything above it.
  */
 :host {
   all: initial !important;
@@ -21,19 +24,37 @@
 
 .root {
   all: initial;
-  --accent: #5eead4;
-  --accent-ink: #04211d;
-  --surface: rgb(15 18 24 / 0.86);
-  --raised: rgb(255 255 255 / 0.055);
-  --line: rgb(255 255 255 / 0.11);
-  --text: #e8ebf0;
-  --muted: #9aa3b2;
+  --bg: var(--web-slm-bg, rgb(15 18 24 / 0.86));
+  --surface: var(--web-slm-surface, rgb(255 255 255 / 0.055));
+  --border: var(--web-slm-border, rgb(255 255 255 / 0.11));
+  --text: var(--web-slm-text, #e8ebf0);
+  --muted: var(--web-slm-muted, #9aa3b2);
+  --accent: var(--web-slm-accent, #5eead4);
+  --accent-text: var(--web-slm-accent-text, #04211d);
   --warn: #fbbf24;
   --danger: #fca5a5;
+  --instant: #93c5fd;
+  --shade: rgb(0 0 0 / 0.5);
+  --radius: var(--web-slm-radius, 16px);
   display: block;
   color: var(--text);
   color-scheme: dark;
-  font: 14px/1.55 ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  font: 14px/1.55 var(--web-slm-font-family, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif);
+}
+
+:host([data-scheme='light']) .root {
+  --bg: var(--web-slm-bg, rgb(255 255 255 / 0.97));
+  --surface: var(--web-slm-surface, rgb(15 18 24 / 0.045));
+  --border: var(--web-slm-border, rgb(15 18 24 / 0.16));
+  --text: var(--web-slm-text, #1b2230);
+  --muted: var(--web-slm-muted, #565f6e);
+  --accent: var(--web-slm-accent, #0f766e);
+  --accent-text: var(--web-slm-accent-text, #fff);
+  --warn: #b45309;
+  --danger: #b91c1c;
+  --instant: #2563eb;
+  --shade: rgb(15 18 24 / 0.2);
+  color-scheme: light;
 }
 
 *,
@@ -69,11 +90,11 @@ button {
   gap: 10px;
   margin-left: auto;
   padding: 11px 16px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   border-radius: 999px;
-  background: var(--surface);
+  background: var(--bg);
   backdrop-filter: blur(18px) saturate(1.4);
-  box-shadow: 0 10px 30px rgb(0 0 0 / 0.35);
+  box-shadow: 0 10px 30px color-mix(in srgb, var(--shade) 70%, transparent);
   font-weight: 600;
   transition: border-color 0.15s;
 }
@@ -104,7 +125,7 @@ button {
 }
 
 .dot[data-tone='instant'] {
-  background: #93c5fd;
+  background: var(--instant);
 }
 
 @keyframes pulse {
@@ -122,16 +143,16 @@ button {
   height: min(600px, calc(100dvh - 104px));
   margin-bottom: 12px;
   overflow: hidden;
-  border: 1px solid var(--line);
-  border-radius: 16px;
-  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
   backdrop-filter: blur(22px) saturate(1.4);
-  box-shadow: 0 24px 60px rgb(0 0 0 / 0.5);
+  box-shadow: 0 24px 60px var(--shade);
 }
 
 .header {
   padding: 13px 14px 12px;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--border);
 }
 
 .title-row,
@@ -156,7 +177,7 @@ button {
 .badge {
   flex: none;
   padding: 1px 8px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   border-radius: 999px;
   color: var(--muted);
   font-size: 11px;
@@ -174,7 +195,7 @@ button {
   height: 28px;
   padding: 0;
   border: 0;
-  border-radius: 8px;
+  border-radius: calc(var(--radius) / 2);
   background: none;
   color: var(--muted);
   font-size: 18px;
@@ -182,7 +203,7 @@ button {
 }
 
 .icon-button:hover {
-  background: var(--raised);
+  background: var(--surface);
   color: var(--text);
 }
 
@@ -200,9 +221,9 @@ button {
 
 .small-button,
 .chip {
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--raised);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) / 2);
+  background: var(--surface);
   font-size: 12px;
 }
 
@@ -222,7 +243,7 @@ button {
   margin-top: 9px;
   overflow: hidden;
   border-radius: 2px;
-  background: var(--line);
+  background: var(--border);
 }
 
 .progress-fill {
@@ -240,7 +261,7 @@ button {
   padding: 14px;
   overflow-y: auto;
   overscroll-behavior: contain;
-  scrollbar-color: var(--line) transparent;
+  scrollbar-color: var(--border) transparent;
   scrollbar-width: thin;
 }
 
@@ -253,9 +274,10 @@ button {
   max-width: 85%;
   margin-left: auto;
   padding: 7px 12px;
-  border-radius: 12px 12px 3px 12px;
+  border-radius: calc(var(--radius) * 0.75);
+  border-bottom-right-radius: 3px;
   background: var(--accent);
-  color: var(--accent-ink);
+  color: var(--accent-text);
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
@@ -324,7 +346,7 @@ a {
   align-items: flex-end;
   gap: 8px;
   padding: 10px;
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--border);
 }
 
 .input {
@@ -332,9 +354,9 @@ a {
   min-width: 0;
   max-height: 110px;
   padding: 8px 11px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--raised);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) * 0.625);
+  background: var(--surface);
   resize: none;
   field-sizing: content;
 }
@@ -349,9 +371,9 @@ a {
   min-width: 62px;
   padding: 8px 14px;
   border: 1px solid transparent;
-  border-radius: 10px;
+  border-radius: calc(var(--radius) * 0.625);
   background: var(--accent);
-  color: var(--accent-ink);
+  color: var(--accent-text);
   font-weight: 600;
 }
 

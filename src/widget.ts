@@ -3,7 +3,15 @@ import { limitQuestion, MAX_QUESTION_LENGTH } from './fallback';
 import { BRANDON_PORTFOLIO_KNOWLEDGE } from './knowledge/portfolio';
 import { createLink, renderMarkdown, type LinkFilter } from './markdown';
 import { describeDownloadSize, formatBytes } from './models';
-import type { AskResponse, SLMDevice, SLMStateSnapshot, WebSLMConfig } from './types';
+import { resolveTheme } from './theme';
+import type {
+  AskResponse,
+  SLMDevice,
+  SLMStateSnapshot,
+  WebSLMConfig,
+  WebSLMTheme,
+  WebSLMThemeName,
+} from './types';
 import styles from './widget.css?inline';
 
 export interface WebSLMWidgetOptions extends WebSLMConfig {
@@ -19,6 +27,8 @@ export interface WebSLMWidgetOptions extends WebSLMConfig {
   suggestions?: readonly { label: string; question: string }[];
   /** Open the panel immediately. Default `false`. */
   open?: boolean;
+  /** A built-in theme, or your own colors on top of one. Default `dark`. */
+  theme?: WebSLMThemeName | WebSLMTheme;
 }
 
 export interface WebSLMWidgetHandle {
@@ -27,6 +37,8 @@ export interface WebSLMWidgetHandle {
   toggle(): void;
   /** Opens the panel and asks a question, as if the visitor had typed it. */
   ask(question: string): Promise<void>;
+  /** Replaces the current theme, including its overrides. */
+  setTheme(theme: WebSLMThemeName | WebSLMTheme): void;
   destroy(): void;
   readonly client: WebSLMClient;
 }
@@ -350,6 +362,25 @@ function mount(options: WebSLMWidgetOptions = {}): WebSLMWidgetHandle {
     client.preload({ ignoreLimits: blocked !== null }).catch(() => {});
   }
 
+  // -- Theme ----------------------------------------------------------------
+
+  const prefersLight = matchMedia('(prefers-color-scheme: light)');
+  let theme = options.theme;
+  let themeProperties: string[] = [];
+
+  function renderTheme(): void {
+    const { scheme, properties } = resolveTheme(theme, prefersLight.matches);
+    host.dataset.scheme = scheme;
+    for (const name of themeProperties) host.style.removeProperty(name);
+    for (const [name, value] of properties) host.style.setProperty(name, value);
+    themeProperties = properties.map(([name]) => name);
+  }
+
+  function setTheme(next: WebSLMThemeName | WebSLMTheme): void {
+    theme = next;
+    renderTheme();
+  }
+
   // -- Open and close -------------------------------------------------------
 
   function renderOpen(): void {
@@ -411,6 +442,8 @@ function mount(options: WebSLMWidgetOptions = {}): WebSLMWidgetHandle {
 
   // -- Start ----------------------------------------------------------------
 
+  renderTheme();
+  prefersLight.addEventListener('change', renderTheme);
   greet();
   const unsubscribe = client.subscribe(renderState);
   renderBusy();
@@ -423,9 +456,11 @@ function mount(options: WebSLMWidgetOptions = {}): WebSLMWidgetHandle {
     close,
     toggle,
     ask,
+    setTheme,
     client,
     destroy() {
       unsubscribe();
+      prefersLight.removeEventListener('change', renderTheme);
       if (!options.client) client.destroy();
       host.remove();
     },

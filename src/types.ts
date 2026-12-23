@@ -323,3 +323,35 @@ export interface WebSLMConfig {
   /** Supply your own worker, for example a mock in tests. */
   workerFactory?: () => WorkerLike;
 }
+
+// ---------------------------------------------------------------------------
+// Widget theme
+// ---------------------------------------------------------------------------
+
+/** `auto` follows the visitor's `prefers-color-scheme`, also when it changes. */
+export type WebSLMThemeName = 'dark' | 'light' | 'auto';
+
+/**
+ * Overrides for a built-in theme. Values are CSS, and each one is set as a custom property on the
+ * widget's host element: `accentText` becomes `--web-slm-accent-text`. Page styles can set the same
+ * properties; the ones given here win.
+ */
+export interface WebSLMTheme {
+  /** Where everything that is not overridden comes from. Default `dark`. */
+  base?: WebSLMThemeName;
+  /** Panel and launcher background. */
+  bg?: string;
+  /** Background of the input, buttons and starter prompts, on top of `bg`. */
+  surface?: string;
+  text?: string;
+  /** Secondary text. */
+  muted?: string;
+  /** Send button, visitor messages, links and focus rings. */
+  accent?: string;
+  /** Text on top of `accent`. */
+  accentText?: string;
+  border?: string;
+  /** Panel corners, as a length with a unit (`0px`, not `0`). Smaller parts scale with it. */
+  radius?: string;
+  fontFamily?: string;
+}

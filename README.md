@@ -71,14 +71,104 @@ The files must be on the same origin as the page, because browsers refuse to sta
 
 `preloadOnIdle: true` downloads hundreds of megabytes without asking, except for visitors with data saver on. Safari and Firefox do not report data saver. Leave it off to let visitors opt in with the widget's **Load** button.
 
+### From npm
+
+The package is ready but **not published yet**. Until then, run `npm pack` here and install the `.tgz` file it creates.
+
+```bash
+npm install web-slm
+```
+
+```ts
+import { WebSLMWidget } from 'web-slm';
+
+WebSLMWidget.mount({ theme: 'auto' });
+```
+
+The package contains ES modules, type declarations, the worker and the ONNX Runtime files, and installs no dependencies. It is about 11 MB to download and 42 MB on disk, nearly all of it the runtime. Call `mount` in the browser only; importing the package on a server is safe.
+
+Vite 8 (`vite dev` and `vite build`) and webpack 5 were tested and need no configuration: they pick up the worker and the runtime files by themselves.
+
 ### On brandonbehbahani.github.io
 
 The portfolio is a Next.js static export. Either:
 
 - copy `dist/` to `public/web-slm/` in the portfolio repository, or
-- publish this repository with GitHub Pages. It is then served from `https://brandonbehbahani.github.io/web-slm/`, which is the same origin.
+- publish this repository [with GitHub Pages](#deploy-to-github-pages). It is then served from `https://brandonbehbahani.github.io/web-slm/`, which is the same origin.
 
-Then add the snippet above to the page.
+Then add this to the page:
+
+```html
+<script type="module">
+  import { WebSLMWidget } from '/web-slm/web-slm.js';
+
+  WebSLMWidget.mount({ preloadOnIdle: false });
+</script>
+```
+
+The portfolio uses `preloadOnIdle: false`: Instant Knowledge answers at once with no model download, and visitors press **Load** if they want the local model. Set it to `true` to change that.
+
+## Deploy to GitHub Pages
+
+All URLs in `dist/` are relative, so it works at `/` and at `/web-slm/`. Check it locally with `npm run build && npm run preview:pages`, which serves it at `http://localhost:4173/web-slm/`.
+
+### From the command line
+
+Run this in a clean checkout. It builds the demo and replaces the `gh-pages` branch with it:
+
+```bash
+npm ci && npm run build && touch dist/.nojekyll && npx gh-pages@6 --dist dist --dotfiles --message "Deploy demo"
+```
+
+Once, after the first run: **Settings → Pages → Build and deployment → Source: Deploy from a branch**, branch `gh-pages`, folder `/ (root)`. The site appears at `https://brandonbehbahani.github.io/web-slm/`. Run the command again for every update.
+
+### With GitHub Actions
+
+Alternatively, let every push to `main` deploy. Set **Settings → Pages → Source** to **GitHub Actions**, and add this file as `.github/workflows/pages.yml` after the merge. Pushing it needs a token with the `workflow` scope; creating the file on github.com works too.
+
+```yaml
+name: Deploy demo to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: npm run eval
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: dist
+      - id: deployment
+        uses: actions/deploy-pages@v5
+```
+
+Use one of the two, not both. GitHub Pages cannot set headers, so WASM [runs on one thread](#threads-for-wasm) there.
 
 ## Widget API
 
@@ -88,6 +178,7 @@ widget.open();
 widget.close();
 widget.toggle();
 widget.ask('Tell me about Hearth'); // opens the panel and asks
+widget.setTheme('light');           // see Theming
 widget.client;                      // the WebSLMClient
 widget.destroy();
 ```
@@ -100,15 +191,47 @@ widget.destroy();
 | `title`, `launcherLabel`, `greeting` | from the pack | Text in the widget |
 | `suggestions` | from the pack | Starter prompts: `{ label, question }[]` |
 | `open` | `false` | Start with the panel open |
+| `theme` | `'dark'` | `'light'`, `'auto'` or your own tokens, see [Theming](#theming) |
 | `container` | `document.body` | Where the widget is attached |
 | `client` | new client | Share an existing client |
 
 Enter sends, Shift+Enter adds a line, and Escape closes the panel. The ↺ button starts a new chat: it clears the messages and the conversation memory.
 
+### Theming
+
+`'dark'` is the default. `'auto'` follows the visitor's `prefers-color-scheme`, also when it changes. For your own look, override tokens of a built-in theme:
+
+```ts
+WebSLMWidget.mount({ theme: { base: 'light', accent: '#be123c', radius: '4px' } });
+```
+
+Or set the same tokens in the page's CSS, on the widget's element or anything above it:
+
+```css
+div[data-web-slm] {
+  --web-slm-accent: #be123c;
+  --web-slm-radius: 4px;
+}
+```
+
+| Option | CSS property | |
+| --- | --- | --- |
+| `base` | – | `'dark'` (default), `'light'` or `'auto'`: where all other values come from |
+| `bg` | `--web-slm-bg` | Panel and launcher |
+| `surface` | `--web-slm-surface` | Input, buttons and starter prompts |
+| `text`, `muted` | `--web-slm-text`, `--web-slm-muted` | Text and secondary text |
+| `accent` | `--web-slm-accent` | Send button, visitor messages, links, focus rings |
+| `accentText` | `--web-slm-accent-text` | Text on the accent color |
+| `border` | `--web-slm-border` | |
+| `radius` | `--web-slm-radius` | Panel corners. Needs a unit (`0px`, not `0`). Smaller parts scale with it; the launcher and badges stay round |
+| `fontFamily` | `--web-slm-font-family` | |
+
+Values from `theme` win over the page's CSS. `setTheme()` replaces the whole theme, so earlier overrides are gone. Page CSS applies to the light and the dark theme alike; check the contrast in both if you use `'auto'`.
+
 ## SDK
 
 ```ts
-import { createWebSLM } from './src/index';
+import { createWebSLM } from 'web-slm'; // or './src/index' in this repository
 
 const slm = createWebSLM({ preloadOnIdle: false });
 
@@ -284,9 +407,11 @@ npm run dev        # demo with hot reload
 npm run typecheck
 npm test
 npm run build      # dist/index.html and dist/web-slm.js
+npm run build:lib  # dist-lib/, the npm package with types
 npm run bench      # report: bundle sizes, latency, retrieval scorecard
 npm run eval       # the same numbers against budgets, exits with 1 if one is missed
 npm run preview    # serve dist/
+npm run preview:pages  # serve dist/ at /web-slm/, like GitHub Pages
 ```
 
 For CI, run this on every pull request:
@@ -295,10 +420,10 @@ For CI, run this on every pull request:
 npm ci && npm run typecheck && npm test && npm run build && npm run eval
 ```
 
-`npm run eval` (also `npm run check:budgets`) takes under a second and needs a fresh build. It checks the retrieval scorecard, a p95 below 1 ms for instant answers, at most 30 KB for the SDK with widget and 175 KB for the worker (gzip), and the prompt fence. Parts that are loaded on demand, such as the search by meaning, are not in the 30 KB.
+`npm run eval` (also `npm run check:budgets`) takes under a second and needs a fresh build. It checks the retrieval scorecard, a p95 below 1 ms for instant answers, at most 30 KB for the SDK with widget and 175 KB for the worker (gzip), and the prompt fence. Parts that are loaded on demand are not in the 30 KB: tab sharing and stored files (with the model), Chrome's built-in model, and the search by meaning.
 
 See [FEATURE_MAP.md](FEATURE_MAP.md) for the code layout, [TODO.md](TODO.md) for next steps and [AGENTS.md](AGENTS.md) for contributor rules.
 
 ## License
 
-[MIT](LICENSE). The models have their own licenses on the Hugging Face Hub.
+[MIT](LICENSE). The builds contain [Transformers.js](https://github.com/huggingface/transformers.js) (Apache 2.0) and [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT). The models have their own licenses on the Hugging Face Hub.

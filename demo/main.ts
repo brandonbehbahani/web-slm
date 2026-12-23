@@ -18,6 +18,8 @@ import {
   type StorageBackend,
   type TabRole,
   type WebSLMClient,
+  type WebSLMTheme,
+  type WebSLMThemeName,
   type WebSLMWidgetHandle,
 } from '../src/index';
 import { describeDownloadSize, formatBytes } from '../src/models';
@@ -41,6 +43,26 @@ const QUESTIONS = [
   'Tell me more about the second one',
   'Is Brandon available for hire?',
   'How can I contact Brandon?',
+];
+
+const CUSTOM_THEME: WebSLMTheme = {
+  base: 'light',
+  bg: '#fff7ed',
+  surface: '#ffedd5',
+  text: '#431407',
+  muted: '#7c4a2d',
+  accent: '#be123c',
+  accentText: '#ffffff',
+  border: '#fdba74',
+  radius: '4px',
+  fontFamily: "Georgia, 'Times New Roman', serif",
+};
+
+const THEMES: { label: string; theme: WebSLMThemeName | WebSLMTheme }[] = [
+  { label: 'Dark', theme: 'dark' },
+  { label: 'Light', theme: 'light' },
+  { label: 'Auto', theme: 'auto' },
+  { label: 'Custom', theme: CUSTOM_THEME },
 ];
 
 const STATUS_LABEL: Record<SLMStatus, string> = {
@@ -112,6 +134,7 @@ const copyButton = byId('copy', HTMLButtonElement);
 
 let widget: WebSLMWidgetHandle;
 let client: WebSLMClient | undefined;
+let theme: WebSLMThemeName | WebSLMTheme = 'dark';
 let lastStatus: SLMStatus | null = null;
 
 async function refreshCache(): Promise<void> {
@@ -219,6 +242,7 @@ function mountWidget(): void {
   });
   client = created;
   widget = WebSLMWidget.mount({
+    theme,
     client: {
       ...created,
       async ask(question, options) {
@@ -272,6 +296,31 @@ for (const question of QUESTIONS) {
   button.addEventListener('click', () => void widget.ask(question));
   byId('questions', HTMLElement).append(button);
 }
+
+function renderTheme(): void {
+  for (const button of byId('themes', HTMLElement).children) {
+    button.setAttribute('aria-pressed', String(THEMES.find(({ label }) => label === button.textContent)?.theme === theme));
+  }
+  const value =
+    typeof theme === 'string'
+      ? `'${theme}'`
+      : JSON.stringify(theme, null, 2).replace(/^(\s+)"(\w+)":/gm, '$1$2:');
+  byId('theme-code', HTMLElement).textContent = `widget.setTheme(${value});`;
+}
+
+for (const choice of THEMES) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = choice.label;
+  button.addEventListener('click', () => {
+    theme = choice.theme;
+    widget.setTheme(theme);
+    widget.open();
+    renderTheme();
+  });
+  byId('themes', HTMLElement).append(button);
+}
+renderTheme();
 
 byId('snippet', HTMLElement).textContent = EMBED_SNIPPET;
 

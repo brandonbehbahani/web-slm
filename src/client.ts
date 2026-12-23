@@ -1,4 +1,4 @@
-import { clearModelCache } from './cache';
+import { canShareAcrossTabs, createDeferredWorker } from './deferred';
 import { checkMemory, detectBuiltInAI, getDeviceClass, getLanguageModel } from './device';
 import {
   answerSearch,
@@ -13,9 +13,8 @@ import type { HybridSearch } from './hybrid';
 import { BRANDON_PORTFOLIO_KNOWLEDGE, buildSystemPrompt, formatFacts } from './knowledge/portfolio';
 import { createConversationMemory } from './memory';
 import { getDefaultModelId, getModelInfo } from './models';
-import { canShareAcrossTabs, createTabSharedWorker } from './multitab';
+import { requestPersistence } from './persistence';
 import { analyzeQuestion, indexPack, knownShare, MIN_COVERAGE } from './retrieval';
-import { requestPersistence } from './storage';
 import type {
   AskOptions,
   AskResponse,
@@ -224,7 +223,18 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
 
   function createModelWorker(): WorkerLike {
     const create = config.workerFactory ?? createDefaultWorker;
-    return sharesTabs && canShareAcrossTabs() ? createTabSharedWorker(modelId, create) : create();
+    if (!sharesTabs || !canShareAcrossTabs()) return create();
+    return createDeferredWorker(() =>
+      import('./multitab').then(
+        ({ createTabSharedWorker }) =>
+          () =>
+            createTabSharedWorker(modelId, create),
+        (error: unknown) => {
+          console.warn('[web-slm] Sharing between tabs could not be loaded.', error);
+          return create;
+        },
+      ),
+    );
   }
 
   function startWorker(create: () => WorkerLike): void {
@@ -660,7 +670,7 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
 
   async function clearCache(): Promise<void> {
     assertAlive();
-    if (!worker) return clearModelCache();
+    if (!worker) return (await import('./cache')).clearModelCache();
     const id = createId();
     const request = defer<void>();
     cacheRequests.set(id, request);

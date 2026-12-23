@@ -168,11 +168,30 @@ Scorecard before this phase (`npm run bench`, small hand-written set): exact wor
 ### Phase 4: Ship, Portfolio Integration & Packaging
 
 - [ ] **Try the demo on real devices**: a GPU with shader-f16 (the `q4f16` path), Safari, Firefox and a phone. Add the results to the baseline.
-- [ ] **Deploy the demo to GitHub Pages.**
-- [ ] **Add the widget to brandonbehbahani.github.io**, and keep it in sync with Idea Forge.
-- [ ] **Decide whether the portfolio uses `preloadOnIdle`** or leaves the download to the visitor.
-- [ ] **Publish to npm**: separate library build, type declarations (`.d.ts`), remove `private`.
-- [ ] **Theming options for the widget.**
+  - Status: only Google Chrome 157 (headless, no GPU) exists on the development machine. No Firefox, WebKit or Playwright browser. Use the [checklist](#real-device-checklist).
+- [x] **Make the demo ready for GitHub Pages.** It works at `/` and under `/web-slm/`, including the Service Worker and offline use. The README has a one-line deployment and a workflow file to copy.
+- [ ] **Deploy the demo to GitHub Pages**, with [either way in the README](README.md#deploy-to-github-pages). Neither has been run yet.
+- [x] **Add the widget to brandonbehbahani.github.io.** [Portfolio pull request #10](https://github.com/brandonbehbahani/brandonbehbahani.github.io/pull/10) (`feat/embed-web-slm-widget`, not merged) copies `dist/` into `public/web-slm/` and mounts the widget on `/` with `preloadOnIdle: false`.
+- [x] **Add Idea Forge and the live demos to the knowledge pack.** Hearth and Place Brush link to their demos. Idea Forge comes from portfolio pull request #4, which is still open.
+- [ ] **Once portfolio pull request #4 is merged, swap MavinDAO out.** Until then the pack keeps MavinDAO, which is on `master`, and Idea Forge is left out of "Projects Overview". Then:
+  - remove `project-mavindao`, put Idea Forge in the overview, and update the tests and the scorecard question about MavinDAO;
+  - check that <https://brandonbehbahani.github.io/demos/ideaforge/> works. It was a 404 on 2026-12-23, so **merge that pull request before the widget goes live**.
+- [x] **Decide whether the portfolio uses `preloadOnIdle`** or leaves the download to the visitor.
+  - Decision: `preloadOnIdle: false`. Instant Knowledge answers immediately with 0 MB of model download, and the visitor clicks **Load** for the local model. Brandon can set it to `true` in the snippet.
+- [x] **Make the npm package ready**: `npm run build:lib` writes `dist-lib/` with type declarations, and `private` is gone. Tested as an installed tarball with TypeScript, Vite and webpack.
+- [ ] **Publish to npm.** Check first that the name `web-slm` is free.
+- [x] **Theming options for the widget**: `theme`, `setTheme()` and `--web-slm-*` properties, with a switcher in the demo.
+
+#### Real-device checklist
+
+On each device, open the deployed demo, press **Load Local SLM**, ask "What is Hearth built with?" and "What does it do?", and copy the inspector's "Last answer" into the run log.
+
+- [ ] **Desktop with a real GPU**, Chrome or Edge: the inspector shows "Available, with shader-f16" and answers come from "WebGPU (q4f16)". Compare the answers with those on WASM.
+- [ ] **Safari on macOS**: answers, resuming after a reload halfway through the download, the light theme. Safari before 26 has to load `ort-wasm-simd-threaded-*.wasm`, the file without asyncify.
+- [ ] **Firefox**: answers, the prompt for persistent storage appears only after pressing Load, two tabs share one model.
+- [ ] **iPhone**: instant answers first. No download without "Load anyway", then the 135M model, and the tab does not reload. The keyboard does not cover the input.
+- [ ] **Android Chrome**: the same, and which model is chosen for the phone's memory.
+- [ ] **All**: Dark, Light, Auto and Custom look right, Auto follows a change of the system setting, and the demo reopens in airplane mode.
 
 ## Run Log
 
@@ -285,3 +304,23 @@ SmolLM2-360M int8 in headless Chrome. Single runs:
 - **Still wrong:** "Did he work on election systems?" is answered with "No", and "When was it built?" about TidepoolHub with its libraries instead of 2026.
 - **Widget:** follow-ups, "New chat" and hostile markup checked in Chrome. No console or page errors.
 - Checks: `npm run typecheck` (0 errors), `npm test`, `npm run build`, `npm run bench` and `npm run eval` (15 of 15 gates) pass.
+
+### 2026-12-23: Phase 4 theming, packaging and deploy readiness
+
+Same machine, headless Chrome 157, one thread, no real GPU. Nothing was deployed or published.
+
+| | Before | After |
+| --- | --- | --- |
+| SDK and widget, gzip | 29.7 KB | 28.8 KB (budget 30) |
+| Worker, gzip | 158.6 KB | 158.6 KB (budget 175) |
+| Tests | 544 passed | 553 passed |
+| `npm run eval` | 15 of 15 | 15 of 15, instant answers p95 0.131 ms |
+
+- **Bundle:** theming and Idea Forge brought the SDK back to 29.7 KB. Tab sharing (1.7 KB) and the code for stored files (1.5 KB) are now loaded with the model instead, so visitors who only get instant answers never download them. The budget does not count these files.
+- **Theming**, checked through computed styles: Dark, Light, Custom, and Auto with the system setting changing while the page is open. `--web-slm-*` from the page's CSS reaches the shadow tree in spite of `all: initial !important`, both set on the host element and inherited from `:root`. The `theme` option wins over it, and `setTheme()` gives it back. The default keeps its colors, corners and shadows.
+- **Subpath:** at `/` and `/web-slm/` on static servers, no failed requests, and the Service Worker's scope is that directory. Under `/web-slm/`, SmolLM2-360M int8 downloaded and answered three questions correctly in the widget. With the server stopped, the page reloaded, loaded the model from OPFS and answered again. A page at `/` that embeds `/web-slm/web-slm.js` with `preloadOnIdle: false` answered without requesting the worker, the runtime or a model.
+- **npm package:** 10.6 MB packed, 41.9 MB unpacked, no dependencies, because Transformers.js is part of the worker file and moved to `devDependencies`. The installed tarball type-checks with `strict` under `bundler` and `nodenext`, with and without `skipLibCheck`. Node can import it.
+- **Bundling the package** with Vite 8.4.5 and webpack 5.114.2: both copy the worker and runtime, and SmolLM2-135M loads and generates in Chrome. The first webpack build crashed in the worker, because it tried to resolve a file that ONNX Runtime only uses from disk; `vite.lib.config.ts` now hides that reference. The 135M answer to "What is Hearth built with?" was replaced by the grounding check.
+- **Not checked:** Firefox, Safari, phones, a real GPU, and the deployment commands themselves.
+- **Portfolio:** [brandonbehbahani.github.io pull request #10](https://github.com/brandonbehbahani/brandonbehbahani.github.io/pull/10), commit `a70d094`, embeds this build on `/`. `npm run verify` passes there. In headless Chrome, at 1440×900 (dark and light) and 375×812, the widget matched the site theme and followed the site's theme toggle. It answered Hearth, Idea Forge and availability questions from Instant Knowledge. Before Load, it requested only `web-slm.js` and the SDK chunk, with no external requests. The only console error was the existing `favicon.ico` 404.
+- **Independent re-check:** at `/` and `/web-slm/`, no request failed, and the Service Worker scope was that directory. The Dark, Light, Custom and Auto buttons changed the computed styles. A `--web-slm-accent` set in page CSS reached the send button. With the server stopped, a reload under `/web-slm/` was served by the Service Worker and answered. The installed tarball type-checked with `strict` under `bundler` and `nodenext`, and `setTheme('neon')` was rejected.

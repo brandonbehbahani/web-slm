@@ -4,7 +4,6 @@
   "description": "In-browser background Small Language Model (SLM) SDK and Shadow DOM chat widget. Web Worker + WebGPU/WASM, zero backend.",
   "license": "MIT",
   "author": "Brandon Behbahani",
-  "private": true,
   "type": "module",
   "repository": {
     "type": "git",
@@ -20,29 +19,42 @@
     "chat-widget",
     "shadow-dom"
   ],
-  "files": [
-    "dist"
-  ],
+  "homepage": "https://github.com/brandonbehbahani/web-slm#readme",
+  "bugs": "https://github.com/brandonbehbahani/web-slm/issues",
+  "sideEffects": false,
+  "main": "./dist-lib/web-slm.js",
+  "module": "./dist-lib/web-slm.js",
+  "types": "./dist-lib/types/index.d.ts",
   "exports": {
-    ".": "./dist/web-slm.js"
+    ".": {
+      "types": "./dist-lib/types/index.d.ts",
+      "default": "./dist-lib/web-slm.js"
+    },
+    "./package.json": "./package.json"
   },
+  "files": [
+    "dist-lib",
+    "LICENSE",
+    "README.md"
+  ],
   "engines": {
     "node": ">=22.12"
   },
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "build:lib": "vite build --config vite.lib.config.ts && tsc -p tsconfig.build.json && node scripts/fix-types.mjs",
     "preview": "vite preview",
+    "preview:pages": "vite preview --base /web-slm/",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "bench": "node scripts/bench.mjs",
     "eval": "node scripts/eval.mjs",
-    "check:budgets": "node scripts/eval.mjs"
-  },
-  "dependencies": {
-    "@huggingface/transformers": "^4.3.2"
+    "check:budgets": "node scripts/eval.mjs",
+    "prepack": "npm run build:lib"
   },
   "devDependencies": {
+    "@huggingface/transformers": "^4.3.2",
     "typescript": "^7.1.2",
     "vite": "^8.4.5",
     "vitest": "^5.1.2"

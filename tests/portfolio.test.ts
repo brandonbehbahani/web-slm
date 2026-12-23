@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { answerFromKnowledge } from '../src/fallback';
 import { BRANDON_PORTFOLIO_KNOWLEDGE as pack, buildSystemPrompt } from '../src/knowledge/portfolio';
 
-/** Every external URL in the portfolio's src/data/. Anything else would be invented. */
+/**
+ * Every URL in the portfolio's src/data/. Anything else would be invented. The demos are the
+ * `links.live` of their case studies, which for Idea Forge is still in pull request #4.
+ */
 const VERIFIED_URLS = new Set([
   'https://brandonbehbahani.github.io/',
   'https://github.com/brandonbehbahani',
@@ -12,6 +15,9 @@ const VERIFIED_URLS = new Set([
   'https://github.com/brandonbehbahani/hearth',
   'https://github.com/brandonbehbahani/MavinDAO',
   'https://github.com/brandonbehbahani/BreadCrumbMiami',
+  'https://brandonbehbahani.github.io/demos/hearth/',
+  'https://brandonbehbahani.github.io/demos/place-brush/',
+  'https://brandonbehbahani.github.io/demos/ideaforge/',
   'mailto:brandonbehbahani@gmail.com',
   'tel:+17868165919',
 ]);
@@ -57,6 +63,25 @@ describe('BRANDON_PORTFOLIO_KNOWLEDGE', () => {
     expect(contact?.links?.map((link) => link.label)).toEqual(
       expect.arrayContaining(['Email', 'GitHub', 'LinkedIn', 'X', 'Portfolio']),
     );
+  });
+
+  it('links the live demos', () => {
+    for (const name of ['Hearth', 'Place Brush', 'Idea Forge']) {
+      const path = name.toLowerCase().replace(' ', '-').replace('idea-forge', 'ideaforge');
+      const { text } = answerFromKnowledge(pack, `Tell me about ${name}`);
+      expect(text).toContain(`[Live demo](https://brandonbehbahani.github.io/demos/${path}/)`);
+    }
+  });
+
+  it('knows Idea Forge without counting it as published yet', () => {
+    for (const question of ['What is Idea Forge?', 'Tell me about IdeaForge', 'Has he built any AI agents?']) {
+      const answer = answerFromKnowledge(pack, question);
+      expect(answer.citations[0]?.id).toBe('project-ideaforge');
+      expect(answer.text).not.toContain("I don't have verified");
+    }
+    const overview = pack.entries.find((entry) => entry.id === 'projects-overview');
+    expect(JSON.stringify(overview)).not.toContain('Idea Forge');
+    expect(JSON.stringify(overview)).toContain('MavinDAO');
   });
 
   it('can answer each of its suggested questions', () => {

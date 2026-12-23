@@ -4,11 +4,13 @@
 
 | File | Responsibility | Depends on |
 | --- | --- | --- |
-| `src/index.ts` | Public exports. Built to `dist/web-slm.js`. | everything below |
+| `src/index.ts` | Public exports. Built to `dist/web-slm.js` and `dist-lib/web-slm.js`. The functions for stored files load `cache` on the first call. | everything below |
 | `src/types.ts` | Shared types, including the worker protocol. | – |
-| `src/client.ts` | `createWebSLM`: state machine, choosing a tier and default model, worker lifecycle, asking for persistent storage, choosing how to answer, conversation history. Loads `builtin` and `hybrid` on demand. | `multitab`, `fallback`, `memory`, `retrieval`, `grounding`, `knowledge`, `cache`, `storage`, `device`, `models` |
+| `src/client.ts` | `createWebSLM`: state machine, choosing a tier and default model, worker lifecycle, asking for persistent storage, choosing how to answer, conversation history. Loads `builtin`, `hybrid`, `multitab` and `cache` on demand. | `deferred`, `persistence`, `fallback`, `memory`, `retrieval`, `grounding`, `knowledge`, `device`, `models` |
 | `src/builtin.ts` | Tier 0: Chrome's `LanguageModel` behind the worker protocol. Runs on the page. | `device`, `cache`, `metrics`, `prompt` |
-| `src/multitab.ts` | Shares one worker between tabs: leader election, delegation and failover, also behind the worker protocol. | `types` |
+| `src/multitab.ts` | Shares one worker between tabs: leader election, delegation and failover, also behind the worker protocol. A chunk of its own, loaded with the model. | `deferred`, `types` |
+| `src/deferred.ts` | `createDeferredWorker` stands in for the shared worker while `multitab` is loading. `canShareAcrossTabs`. | `types` |
+| `src/persistence.ts` | `requestPersistence`: asks the browser to keep the model. | – |
 | `src/worker.ts` | Owns the model: device choice, WASM threads, storage check, pausable download, generation, abort. A second instance computes embeddings. | Transformers.js, `device`, `cache`, `storage`, `ort`, `models`, `kvcache`, `metrics`, `prompt`, `yield` |
 | `src/kvcache.ts` | `createPrefixCache`: keeps the attention states of the last prompt and hands out copies of the shared prefix. | – |
 | `src/prompt.ts` | `buildInstructions` and `buildUserPrompt`: the fixed rules and the fenced question, as every model sees them. `stripControlTokens` removes chat-template tokens. | – |
@@ -22,17 +24,20 @@
 | `src/grounding.ts` | `createGroundingCheck`: finds links, addresses, handles, values and names that the facts do not contain, and the part of an unfinished text that is safe to show. Also recognises repeated instructions, delimiters and a changed role. | `prompt` |
 | `src/knowledge/portfolio.ts` | Brandon's knowledge pack, `buildSystemPrompt`, and `formatFacts`, which the grounding check shares with the prompt. | `prompt`, `types` |
 | `src/device.ts` | WebGPU, software GPU, shader-f16, WASM, isolation, thread count and built-in model detection, the device class (`getDeviceClass`), the order to try devices, and `checkMemory`. | `types` |
-| `src/storage.ts` | Weights in OPFS: `fetchThroughStorage` stores a download while it streams and resumes it with HTTP Range. Also inspects and clears OPFS, and asks for persistence. | – |
+| `src/storage.ts` | Weights in OPFS: `fetchThroughStorage` stores a download while it streams and resumes it with HTTP Range. Also inspects and clears OPFS. | `persistence` |
 | `src/cache.ts` | Everything stored, in OPFS and the Cache API: `modelCache` for Transformers.js, `inspectModelCache`, `clearModelCache`. `checkStorage` compares what is left to download with the free space. | `storage`, `models`, `types` |
 | `src/models.ts` | Model catalog with tiers, licences, sizes and the dtype for WASM. `recommendModel`, `getDefaultModelId`. | `device`, `types` |
 | `src/ort.ts` | URLs of the ONNX Runtime files that are built into `dist/assets/`. | – |
 | `src/offline.ts` | `registerOffline`: registers the Service Worker and reports when the files are stored. | – |
-| `src/widget.ts` | `WebSLMWidget.mount`: the chat interface. | `client`, `fallback`, `markdown`, `models` |
-| `src/widget.css` | Widget styles, inlined into the shadow root. | – |
+| `src/widget.ts` | `WebSLMWidget.mount`: the chat interface. | `client`, `fallback`, `markdown`, `models`, `theme` |
+| `src/theme.ts` | `resolveTheme`: turns the `theme` option into a color scheme and `--web-slm-*` properties. No DOM. | `types` |
+| `src/widget.css` | Widget styles, inlined into the shadow root. Defaults for both color schemes. | – |
 | `src/markdown.ts` | Safe rendering of a small Markdown subset to DOM nodes. | – |
-| `index.html`, `demo/` | Demo page with the live inspector. | `src/index`, `src/models` |
+| `index.html`, `demo/` | Demo page with the theme switcher and the live inspector. | `src/index`, `src/models` |
 | `demo/sw.ts` | Service Worker of the demo, built to `dist/sw.js`. `vite.config.ts` fills in the list of files and a version. | – |
-| `tests/` | Retrieval, conversation memory, prompt fence and leaks, search by meaning, pack integrity, grounding check, device limits, model recommendations, storage and resuming against a local HTTP server, offline registration, token metrics, built-in model, tab sharing, KV cache, client tests with a mock worker, and `worker.test.ts`, which runs the real worker with a mock of Transformers.js. | – |
+| `vite.config.ts` | Builds `dist/`: the demo, its Service Worker and the embeddable SDK. | – |
+| `vite.lib.config.ts`, `tsconfig.build.json`, `scripts/fix-types.mjs` | `npm run build:lib`: `dist-lib/`, the npm package. | – |
+| `tests/` | Theme tokens, retrieval, conversation memory, prompt fence and leaks, search by meaning, pack integrity, grounding check, device limits, model recommendations, storage and resuming against a local HTTP server, offline registration, token metrics, built-in model, tab sharing, KV cache, client tests with a mock worker, and `worker.test.ts`, which runs the real worker with a mock of Transformers.js. | – |
 | `tests/adversarial.test.ts` | Prompt injection, out-of-scope questions, extreme input, abort, follow-ups and grounding edge cases. The place to pin known gaps with `it.fails` and `it.todo`. | `client`, `fallback`, `memory`, `prompt`, `grounding`, `knowledge` |
 | `scripts/scorecard.mjs` | The retrieval scorecard, and how latency and bundle sizes are measured. Runs in Node, without a browser or model. | a built `dist/` |
 | `scripts/bench.mjs` | `npm run bench`: prints those measurements. | `scorecard.mjs` |
@@ -77,6 +82,16 @@ Without OPFS, with a full disk, or while another tab has the lock, the download 
 ### Offline
 
 `dist/sw.js` stores the page, the scripts and the ONNX runtime when the demo is first opened. Files in `assets/` have a hash in their name and are served from the cache first, everything else from the network first. It ignores other origins, so model files stay with the worker. The SDK does not register it by itself.
+
+### Theming the widget
+
+1. `resolveTheme` picks `dark` or `light`. For `auto`, the widget listens to `prefers-color-scheme` and resolves again on a change.
+2. The scheme becomes `data-scheme` on the host element, and token overrides become inline `--web-slm-*` properties there. `setTheme` removes the ones it set before.
+3. In the shadow root, each internal token reads its public property and falls back to the default of the scheme: `--accent: var(--web-slm-accent, …)`. `all: initial` on the host does not reset custom properties, so values from the page's CSS arrive as well. Inline ones win over them.
+
+### Building the npm package
+
+`vite.lib.config.ts` is an ordinary build with `src/index.ts` as the only entry, because Vite's library mode would inline the 27 MB runtime as base64. A small plugin rewrites the worker and runtime URLs to `new URL("./file", import.meta.url)`, the only form that Vite and webpack follow in a consumer's build. It fails the build if the worker URL no longer has that form. Transformers.js is part of the worker file, and therefore a `devDependency`. `tsc` writes the declarations, and `fix-types.mjs` adds the `.js` extensions that `moduleResolution: nodenext` needs.
 
 ### Answering a question
 
@@ -124,6 +139,7 @@ An entry scores BM25 over its fields (alias, title, tag, summary, details, in fa
 | Fix a question that finds the wrong entry | Add an alias to the right entry, and a case to `tests/fallback.test.ts`. |
 | Close a known gap | Fix it, then change its `it.fails` in `tests/adversarial.test.ts` to `it`. |
 | Extend the retrieval scorecard | Add a question and its expected entry to `SCORECARD` in `scripts/scorecard.mjs`. |
+| Add a theme token | Add it to `WebSLMTheme` in `src/types.ts` and read `--web-slm-<name>` in `src/widget.css`. `tests/theme.test.ts` compares the two. |
 | Change a budget | Edit the constants at the top of `scripts/eval.mjs`. |
 | Make lists work with "the second one" | Start each bullet of the overview with the name of its entry, followed by ` — ` or `:`. Both entries need the same `category`. |
 | Search with your own embeddings | Pass `embeddings: { embed }`. |

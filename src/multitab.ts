@@ -1,5 +1,7 @@
 import type { TabRole, WorkerEvent, WorkerLike, WorkerRequest } from './types';
 
+export { canShareAcrossTabs } from './deferred';
+
 /**
  * Lets the tabs of one origin share a single model. The tab that holds a Web Lock is the leader
  * and runs the real worker; the others send it their requests over a `BroadcastChannel`. The
@@ -9,7 +11,8 @@ import type { TabRole, WorkerEvent, WorkerLike, WorkerRequest } from './types';
  * A `SharedWorker` would be simpler, but it has no WebGPU in several browsers and is missing in
  * Chrome on Android. A leader tab keeps the dedicated worker, and with it WebGPU, everywhere.
  *
- * To the client this is an ordinary worker that also reports the tab's role.
+ * To the client this is an ordinary worker that also reports the tab's role. It is a chunk of its
+ * own, loaded with the model, so that visitors who only get instant answers never download it.
  */
 
 const PROTOCOL = 'web-slm/1';
@@ -29,14 +32,6 @@ type PreloadRequest = Extract<WorkerRequest, { type: 'preload' | 'init' }>;
 
 const messageOf = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
-
-export function canShareAcrossTabs(): boolean {
-  return (
-    typeof BroadcastChannel !== 'undefined' &&
-    typeof navigator !== 'undefined' &&
-    typeof navigator.locks?.request === 'function'
-  );
-}
 
 /** Follower ids are prefixed on the way to the worker, since every client counts from 1. */
 const scopeId = (tab: string, id: string): string => `${tab}/${id}`;
