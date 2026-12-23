@@ -19,6 +19,8 @@
 | `src/markdown.ts` | Safe rendering of a small Markdown subset to DOM nodes. | – |
 | `index.html`, `demo/` | Demo page with the live inspector. | `src/index`, `src/models` |
 | `tests/` | Retrieval, pack integrity, grounding check, and client tests with a mock worker. | – |
+| `tests/adversarial.test.ts` | Prompt injection, out-of-scope questions, extreme input, abort and grounding edge cases. Known gaps are pinned with `it.fails` and `it.todo`. | `client`, `fallback`, `grounding`, `knowledge` |
+| `scripts/bench.mjs` | `npm run bench`: bundle sizes, instant-answer latency and a retrieval scorecard. Runs in Node, without a browser or model. | a built `dist/` |
 
 ## Data flow
 
@@ -61,6 +63,8 @@ Text is lowercased, accents and plurals are folded, and stop words and the subje
 | --- | --- |
 | Use other content | Pass your own `KnowledgePack` as `knowledge`. |
 | Fix a question that finds the wrong entry | Add an alias to the right entry, and a case to `tests/fallback.test.ts`. |
+| Close a known gap | Fix it, then change its `it.fails` in `tests/adversarial.test.ts` to `it`. |
+| Extend the retrieval scorecard | Add a question and its expected entry to `SCORECARD` in `scripts/bench.mjs`. |
 | Keep the model away from an entry | Set `exact: true` on it. |
 | Add a model | Pass `modelId`, or add it to `SUPPORTED_MODELS` to list it in the demo. |
 | Build your own interface | Use `createWebSLM` without the widget. |

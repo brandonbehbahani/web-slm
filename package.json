@@ -34,7 +34,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "bench": "node scripts/bench.mjs"
   },
   "dependencies": {
     "@huggingface/transformers": "^3.8.1"

@@ -1,29 +1,149 @@
 # TODO
 
-## P0: ship it
+The engineering roadmap. Work through the phases in order; items inside a phase are independent unless they say otherwise.
 
-- [ ] Try the demo on real devices: a GPU with shader-f16 (the `q4f16` path), Safari, Firefox, and a phone.
-- [ ] Deploy the demo to GitHub Pages.
-- [ ] Add the widget to brandonbehbahani.github.io.
-- [ ] Decide whether the portfolio uses `preloadOnIdle` or leaves the download to the visitor.
+- Known gaps are executable. `tests/adversarial.test.ts` pins them with `it.fails` or `it.todo`. Closing a gap breaks its `it.fails` test, which then becomes a plain `it`.
+- `npm run bench` reports bundle sizes, instant-answer latency and the retrieval scorecard.
+- Line numbers refer to the code as of 2026-12-23.
 
-## P1: quality
+## Baseline Measurements (2026-12-23)
 
-- [ ] Benchmark models and quantizations: download size, time to first token, tokens per second, memory.
-- [ ] Build a small answer-quality set and run it against each supported model. The prompt was tuned on SmolLM2 only.
-- [ ] Check the knowledge pack against the portfolio's `src/data/` automatically, so the two cannot drift apart.
-- [ ] Add browser tests for the widget and worker.
-- [ ] Continue a download after a dropped connection with HTTP Range requests. Pausing works only while the connection and tab stay open.
-- [ ] Tolerate typos in retrieval.
+Linux x86_64, 8 vCPU, 15 GiB RAM, headless Chrome against `vite preview`, without COOP/COEP headers.
 
-## P2: features
+### Bundle
 
-- [ ] Multi-turn conversation memory, so "what is it built with?" works after a question about a project.
-- [ ] Service Worker caching of the page and runtime for full offline use.
-- [ ] Self-hosted ONNX runtime files instead of jsDelivr.
-- [ ] Publish to npm: separate library build, type declarations, remove `private`.
-- [ ] Theming options for the widget.
+| File in `dist/` | Raw | Gzip |
+| --- | --- | --- |
+| `assets/src-BixRS8AL.js` (main-thread SDK and widget) | 42,457 B (41.5 KB) | 16,040 B (15.7 KB) |
+| `assets/worker-BPWzZGZS.js` (Transformers.js v3 worker) | 889,181 B (868.3 KB) | 219,996 B (214.8 KB) |
+| `assets/ort-wasm-simd-threaded.jsep-B0T3yYHD.wasm` (ONNX Runtime Web) | 21,596,019 B (20.6 MB) | 5,068,907 B (4.8 MB) |
+| `index.html` | 4,323 B | 1,733 B |
+| `web-slm.js` | 290 B | 241 B |
+| Demo JS and CSS | 8,398 B | 3,523 B |
 
-## Dependencies
+Gzip sizes depend on the compressor. `npm run bench` uses Node's zlib and differs slightly from this table, so compare bench runs with bench runs.
 
-- [ ] Move to Transformers.js v4. The v3 line pulls in versions of `sharp` and `tar` that `npm audit` flags. They are used only in Node and are not part of the browser bundle.
+### Environment
+
+| Check | Result |
+| --- | --- |
+| `crossOriginIsolated`, `SharedArrayBuffer` | Both false, as on GitHub Pages and other static hosts without COOP and COEP. ONNX WASM silently runs on one thread, even with 8 cores. |
+| `globalThis.LanguageModel` (Chrome Prompt API) | Present, not used by web-slm |
+| Main-thread JS heap | 1.39 MB before load, 2.24 MB after load, 1.40 MB after generation. The heavy memory is in the worker and WASM heap. |
+
+### Latency
+
+Model: `HuggingFaceTB/SmolLM2-360M-Instruct`, q4, 390,052,544 B (about 390 MB), single-threaded WASM.
+
+| Step | Result |
+| --- | --- |
+| Instant answer (`answerFromKnowledge`, 200 runs) | p50 0.0 ms, p95 0.1 ms, p99 0.6 ms |
+| Cold download and init | 28,506.1 ms (28.5 s) |
+| Warm reload from the Cache API | 2,270.9 ms (2.27 s, about 12.5x faster) |
+
+| Question | First token | Total | Token events | Rate | Answer quality |
+| --- | --- | --- | --- | --- | --- |
+| What is TidepoolHub? | 11,861.7 ms (11.9 s) | 44,559.3 ms (44.6 s) | 27 | ~0.80/s | Repeated itself: "…is a Solidity ERC-1155 bonding-curve hub… It is a singleton Solidity ERC-1155 bonding-curve hub." |
+| What is Hearth built with? | 14,576.7 ms (14.6 s) | 17,686.0 ms (17.7 s) | 5 | ~1.29/s | Dropped most of the stack: "Hearth is built with Rust." |
+
+**The rate counts token events, not model tokens.** `TextStreamer` holds text back until a space, so one event is roughly one word and can cover several tokens. The real tokens per second are higher and have not been measured. Phase 0 fixes the metric; do not compare these rates with other projects' tok/s.
+
+No real GPU, Safari, Firefox or phone has been measured yet.
+
+## Competitive Architecture Notes
+
+What other projects do, and what we take from it.
+
+| Source | Technique | What we adapt |
+| --- | --- | --- |
+| **WebLLM** (`@mlc-ai/web-llm`) | WebGPU kernels compiled ahead of time with TVM/MLC | Nothing directly: we stay on ONNX. It is the WebGPU speed to compare against. |
+| | Paged KV cache and grammar/JSON output engine, C++ compiled to WASM | KV reuse for the stable part of the prompt (Phase 1). Constrained output that cites entry ids (Phase 3). |
+| | One engine shared across tabs through a Service Worker or Web Worker | One model per origin instead of one per tab (Phase 1). |
+| | `tensor-cache.json` splits weights below WebGPU's 1 GiB buffer limit | Check buffer limits before offering a larger model (Phase 2). |
+| **Transformers.js v4** (Feb 2026) | WebGPU runtime rewritten in C++ on ONNX Runtime Web | The upgrade itself (Phase 1). |
+| | Contrib operators `GroupQueryAttention`, `MatMulNBits`, `MultiHeadAttention` and `QMoE` (`com.microsoft.*`), with ~4x faster BERT embeddings | Prefer ONNX exports that use them (Phase 2). Makes local embeddings practical (Phase 3). |
+| | Modular `models.js` for tree-shaking; no `sharp`/`tar` audit flags from v3 | Smaller worker, clean `npm audit` (Phase 1). |
+| **Chrome Built-in AI** (`LanguageModel`) | On the web since Chrome 148, in extensions since 138. Local Gemini Nano with no download by the page. Desktop only: Windows 10/11, macOS 13+, Linux, Chromebook Plus, with 22 GB of free disk. `LanguageModel.availability()` reports its state. | Tier 0 ahead of WebGPU and WASM (Phase 1). |
+| **wllama** and Chrome storage guidance | The Cache API restores a complete response fastest. OPFS (`navigator.storage.getDirectory()`) allows streaming random-access writes, so Range downloads can resume without a 300+ MB blob in memory. | OPFS for downloads in progress (Phase 2). |
+| | `navigator.storage.persist()` and `estimate()` | Check the quota before a download and ask for persistence after it (Phase 2). |
+
+What should set web-slm apart is none of these. It is a page that answers at once from verified facts, and a model whose checkable claims are tested against those facts. That is why Phase 0 closes the holes in that test before anything gets faster.
+
+## Improvement Roadmap
+
+### Phase 0: Immediate Wins, Security & Grounding Hardening
+
+Small changes, no new dependencies.
+
+- [ ] **Do not trust the question as a source.** `src/client.ts:333` passes `${systemPrompt}\n${question}` to `findUnsupportedDetails`, so a number, email or link planted in a leading question passes when the model repeats it. Check against the facts only.
+  - Done when: the "that only the question contains" tests are plain tests.
+- [ ] **Widen the grounding check.** The `CHECKABLE` pattern in `src/grounding.ts:2` misses bare domains (`github.com/fake`), single digits ("5 years"), upper-case schemes (`HTTPS://`) and invented names or employers. `src/grounding.ts:13` also compares substrings, so "26 users" is accepted because the facts contain "2026". Compare whole values. Names need their own rule, such as capitalised words that appear nowhere in the pack.
+  - Done when: the five `Phase 0: rejects …` format tests are plain tests, list numbering is still ignored, and correct answers in the evaluation set are not rejected.
+- [ ] **Check text before showing it.** `src/client.ts:209-212` streams tokens, but grounding runs at `complete`, so a rejected answer flickers on screen first. Release text in checked segments.
+  - Done when: `onToken` never delivers a detail that is later rejected.
+- [ ] **Check aborted answers.** `src/client.ts:334` skips the check when the visitor presses Stop, so the partial text keeps any invented link.
+  - Done when: "checks the partial text of an aborted answer" is a plain test.
+- [ ] **Limit the question length.** Matching unknown words in `src/fallback.ts:205-207` takes quadratic time and repeats all of them in the answer. A question of 100,000 different words blocked Node for 13.6 s and returned 689,511 characters (measured 2026-12-23). In a browser this freezes the page.
+  - Done when: "caps how much of a long question is repeated" is a plain test, and that same question returns without a visible freeze.
+- [ ] **Replace the timer in `yieldBetweenSteps`** (`src/worker.ts:154-163`). `setTimeout(resolve, 0)` before each forward pass is clamped to 4 ms once timers nest past depth 5. `MessageChannel` is not clamped. The gain is at most about 4 ms per step: invisible at today's WASM speed, but it matters once steps are fast.
+  - Done when: abort still works during WASM generation in a real browser.
+- [ ] **Measure real tokens.** Count tokens in the worker with `token_callback_function`, and report first-token time, tokens per second and prompt length.
+  - Done when: the baseline table has true tok/s next to the event rate.
+
+### Phase 1: Runtime, Multi-Tier Inference & Throughput
+
+Baseline to beat: first token in 11.9 s and 14.6 s on single-threaded WASM.
+
+- [ ] **Move to Transformers.js v4.** The v3 line pulls in versions of `sharp` and `tar` that `npm audit` flags. They are used only in Node and are not part of the browser bundle. Check the cache bucket name in `src/cache.ts`, the `env.remoteHost` fetch gate and the `forward` patch, which all rely on v3 behaviour.
+  - Done when: `npm audit` is clean, the worker is no larger than 219,996 B gzip, and a real-browser run gives equal or better answers.
+- [ ] **Chrome `LanguageModel` as Tier 0.** Detect it with `LanguageModel.availability()` in `src/device.ts:20-44` and prefer it when it is ready. Confirm where the API is exposed first: if it is missing in workers, this tier has to run from the client. Never start Chrome's own model download without the visitor asking. The same prompt and grounding check apply.
+  - Done when: a supported Chrome answers without downloading weights, and every other browser behaves as today.
+- [ ] **Reuse the KV cache.** `src/worker.ts:264-273` processes the full prompt again on every turn, which dominates the wait for the first token. Keep `past_key_values` for the longest shared token prefix. The facts change with each question, so only the fixed instructions are shared at first; follow-up questions about the same entry gain the most (needs multi-turn, Phase 3).
+  - Done when: a second question about the same entry starts measurably sooner, with identical output.
+- [ ] **Decide on threads for WASM.** Without COOP and COEP there is no `SharedArrayBuffer`. Options: document the headers for hosts that can set them, add the headers with a Service Worker on GitHub Pages, or accept one thread and give those visitors a smaller model. Isolation can break third-party embeds on the host page, so keep it opt-in.
+  - Done when: threaded and single-threaded runs are measured on the same machine and the choice is written down in the README.
+- [ ] **Share one model between tabs.** Use a `SharedWorker` where it works, or a leader tab with Web Locks and `BroadcastChannel`. Check WebGPU support in shared workers on each browser first.
+  - Done when: a second tab answers without loading a second copy, and closing the first tab does not break it.
+- [ ] **Recognise software GPUs.** `src/device.ts` accepts any adapter. Read `adapter.info` and treat a software adapter as "no WebGPU".
+
+### Phase 2: Resilient Storage, Mobile Safety & Model Tiering
+
+- [ ] **Resume downloads after a dropped connection or closed tab** with HTTP Range requests. The gate in `src/worker.ts:36-78` only stalls a live response in memory, so pausing works only while the connection and tab stay open. Write chunks to OPFS, validate with the ETag before resuming, and check the final size.
+  - Done when: closing the tab halfway and reopening it downloads only the rest.
+- [ ] **Guard storage.** Compare `navigator.storage.estimate()` with the model size before starting, and call `navigator.storage.persist()` after the visitor opts in. `clearCache()` and `inspectModelCache()` must cover OPFS too.
+  - Done when: too little space gives a clear message instead of a failed download.
+- [ ] **Tier models by device.** `src/device.ts` ignores `navigator.deviceMemory` and mobile limits, while tabs on iOS Safari and low-memory Android are killed at roughly 300-500 MB. The default q4 weights alone are about 390 MB. `deviceMemory` is not available everywhere, so treat unknown phones as small and stay on instant answers.
+  - Done when: no tested phone reloads the tab when loading the model.
+- [ ] **Update the model list.** Evaluate newer ONNX models such as Qwen3-0.6B and Gemma-3-1B. Add one only after checking its Hub id, file sizes, licence and answers.
+- [ ] **Benchmark models and quantizations**: download size, time to first token, tokens per second, memory.
+- [ ] **Self-host the ONNX runtime files** instead of using jsDelivr.
+- [ ] **Work fully offline.** Cache the page and runtime with a Service Worker. Needs the self-hosted runtime.
+  - Done when: after one visit, the demo loads and the model answers in airplane mode.
+
+### Phase 3: Retrieval, Multi-Turn Memory & Evaluation Harness
+
+Scorecard on 2026-12-23 (`npm run bench`, small hand-written set): exact wording 6/6, typos 2/6, synonyms 3/6, multi-turn 0/4, out of scope 4/5.
+
+- [ ] **Tolerate typos in retrieval.** `src/fallback.ts:18-43` matches exact stems, so "TidepolHub" and "Solitidy" find nothing. Move to BM25 with a bounded edit distance, applied only to words the pack does not know.
+  - Done when: typos score 6/6 with no loss in the other categories.
+- [ ] **Understand synonyms.** "Curriculum vitae", "uni" and "get hold of" find nothing. "Resume/CV" finds the right entry, but the answer opens by saying "see" is unverified, because filler words count as unknown. "Freelance rates" correctly says that rates are not covered.
+  - Done when: synonyms score 6/6 and the filler-word test is a plain test.
+- [ ] **Stop accidental matches.** "Did he work at Google?" returns BreadCrumbMiami, because its stack lists the Google Maps API.
+- [ ] **Optional: local embeddings** next to BM25, if lexical fixes are not enough. Weigh the extra download against the scorecard gain.
+- [ ] **Multi-turn conversation memory**, so "what is it built with?" works after a question about a project, and "tell me more about the second one" works after a list. No history is sent today. Resolve the reference before retrieval, so instant answers benefit too.
+  - Done when: multi-turn scores 4/4 and its `it.todo` entries are real tests.
+- [ ] **Fence the question.** Mark visitor text as data in the prompt and remove chat-template tokens such as `<|im_start|>`.
+- [ ] **Structured output.** Have the model name the entries it used, and check them. This also helps against repetition; a repetition penalty is ruled out in [AGENTS.md](AGENTS.md).
+- [ ] **Build a small answer-quality set** and run it against each supported model. The prompt was tuned on SmolLM2 only. Include the two baseline failures: the repeated TidepoolHub answer and the incomplete Hearth stack.
+- [ ] **Check the knowledge pack against the portfolio's `src/data/` automatically**, so the two cannot drift apart.
+- [ ] **Add browser tests** for the widget and worker.
+- [ ] **Set CI budgets** for bundle size, instant-answer latency and scorecard results. `npm run bench` only reports today.
+
+### Phase 4: Ship, Portfolio Integration & Packaging
+
+- [ ] **Try the demo on real devices**: a GPU with shader-f16 (the `q4f16` path), Safari, Firefox and a phone. Add the results to the baseline.
+- [ ] **Deploy the demo to GitHub Pages.**
+- [ ] **Add the widget to brandonbehbahani.github.io**, and keep it in sync with Idea Forge.
+- [ ] **Decide whether the portfolio uses `preloadOnIdle`** or leaves the download to the visitor.
+- [ ] **Publish to npm**: separate library build, type declarations (`.d.ts`), remove `private`.
+- [ ] **Theming options for the widget.**
