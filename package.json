@@ -35,7 +35,9 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "bench": "node scripts/bench.mjs"
+    "bench": "node scripts/bench.mjs",
+    "eval": "node scripts/eval.mjs",
+    "check:budgets": "node scripts/eval.mjs"
   },
   "dependencies": {
     "@huggingface/transformers": "^4.3.2"

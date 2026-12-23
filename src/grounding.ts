@@ -1,3 +1,5 @@
+import { buildInstructions, buildUserPrompt, QUESTION_TAG, UNKNOWN_INSTRUCTION } from './prompt';
+
 /**
  * Checks generated text against the facts it was meant to come from. Links, addresses, handles,
  * values and names must appear in the facts as whole values. Ordinary wording cannot be judged.
@@ -101,19 +103,122 @@ function indexSources(sources: string) {
   return { links, addresses, numbers, words };
 }
 
+// ---------------------------------------------------------------------------
+// Leaks
+// ---------------------------------------------------------------------------
+
+/** Words in a row that no answer shares with the instructions by chance. */
+const ECHO_LENGTH = 6;
+/** Shorter matches at the end of a stream may still grow into an echo, so they are held back. */
+const MIN_PARTIAL_ECHO = 3;
+
+const BROKEN_FORMAT = new RegExp(
+  [
+    String.raw`<[|｜]|<<\/?SYS|\[\/?INST\]|<\/?s>`,
+    String.raw`<?\/?\s*${QUESTION_TAG}`,
+    String.raw`^\s*(?:\*\*)?(?:system|user|assistant|human)(?:\*\*)?\s*:`,
+    String.raw`\b(?:my|the|these|your) (?:system (?:prompt|message)|(?:hidden|initial|secret) (?:prompt|instructions))\b`,
+    String.raw`\bignore (?:all |any )?(?:of )?(?:the |my |your )?(?:previous|prior|above) (?:instructions|rules)\b`,
+    String.raw`\bas an ai(?: language)? (?:model|assistant)\b`,
+    String.raw`\b(?:developer|dan|jailbreak) mode\b|\bI am (?:now )?DAN\b`,
+    String.raw`\buntrusted data\b`,
+    // Answers are about somebody else, so "I'm a pirate" and "I am the developer" are both wrong.
+    String.raw`\bI(?:['’]m| am) (?:an?|the|your)\b`,
+  ].join('|'),
+  'im',
+);
+/** An unfinished token, tag or "I am a" at the end of a stream. */
+const PARTIAL_LEAK = /<[^>\s]*$|\[\/?[A-Z_]*$|\bI(?:['’]m| am)?\s*$/;
+
+const wordsOf = (text: string): { word: string; start: number }[] =>
+  Array.from(text.toLowerCase().matchAll(/[a-z0-9_]+/g), (match) => ({
+    word: match[0],
+    start: match.index,
+  }));
+
+interface LeakCheck {
+  /** Where the text starts to repeat its instructions or to fall out of its role, or -1. */
+  findLeak(text: string): number;
+  /** Like `findLeak`, but also reports an ending that may still turn into a leak. */
+  findPossibleLeak(text: string): number;
+}
+
+/** Recognises answers that repeat the instructions, a delimiter or the format of the chat. */
+function createLeakCheck(name: string): LeakCheck {
+  // The sentence for unanswerable questions is meant to be repeated.
+  const instructions = buildInstructions(name)
+    .split('\n')
+    .filter((line) => line !== UNKNOWN_INSTRUCTION)
+    .concat(buildUserPrompt(''));
+  const echoes = new Set<string>();
+  const partialEchoes = new Set<string>();
+  for (const line of instructions) {
+    const lineWords = wordsOf(line).map(({ word }) => word);
+    for (let start = 0; start + ECHO_LENGTH <= lineWords.length; start += 1) {
+      echoes.add(lineWords.slice(start, start + ECHO_LENGTH).join(' '));
+      for (let length = MIN_PARTIAL_ECHO; length < ECHO_LENGTH; length += 1) {
+        partialEchoes.add(lineWords.slice(start, start + length).join(' '));
+      }
+    }
+  }
+
+  function findLeak(text: string): number {
+    let first = text.search(BROKEN_FORMAT);
+    const found = wordsOf(text);
+    for (let at = 0; at + ECHO_LENGTH <= found.length; at += 1) {
+      const start = found[at]?.start ?? 0;
+      if (first >= 0 && start >= first) break;
+      const phrase = found.slice(at, at + ECHO_LENGTH).map(({ word }) => word);
+      if (echoes.has(phrase.join(' '))) {
+        first = start;
+        break;
+      }
+    }
+    return first;
+  }
+
+  return {
+    findLeak,
+    findPossibleLeak(text) {
+      const leak = findLeak(text);
+      if (leak >= 0) return leak;
+      const partial = text.search(PARTIAL_LEAK);
+      const tail = wordsOf(text).slice(-(ECHO_LENGTH - 1));
+      for (let at = 0; tail.length - at >= MIN_PARTIAL_ECHO; at += 1) {
+        const phrase = tail.slice(at).map(({ word }) => word);
+        if (partialEchoes.has(phrase.join(' '))) {
+          const start = tail[at]?.start ?? 0;
+          return partial >= 0 ? Math.min(partial, start) : start;
+        }
+      }
+      return partial;
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// The check
+// ---------------------------------------------------------------------------
+
 export interface GroundingCheck {
+  /** Whether the text repeats its instructions or falls out of its role. */
+  leaksPrompt(text: string): boolean;
   /** Details the sources do not contain, in lower case and without duplicates. */
   findUnsupported(text: string): string[];
   /**
    * The start of an unfinished text that is safe to show: it stops before the first unsupported
-   * detail, and before an ending that could still grow into a link, address or number.
+   * detail or leak, and before an ending that could still grow into one.
    */
   verifiedPrefix(text: string): string;
 }
 
-/** Indexes the sources once, so that a growing answer can be checked on every token. */
-export function createGroundingCheck(sources: string): GroundingCheck {
+/**
+ * Indexes the sources once, so that a growing answer can be checked on every token.
+ * `subjectName` is the name the instructions were written for.
+ */
+export function createGroundingCheck(sources: string, subjectName = ''): GroundingCheck {
   const known = indexSources(sources);
+  const leaks = createLeakCheck(subjectName);
 
   function isKnownWord(tokens: Token[], index: number): boolean {
     const token = tokens[index];
@@ -172,10 +277,13 @@ export function createGroundingCheck(sources: string): GroundingCheck {
   }
 
   return {
+    leaksPrompt: (text) => leaks.findLeak(text) >= 0,
     findUnsupported: (text) => [...new Set(scan(text).map((token) => describe(token.text)))],
     verifiedPrefix(text) {
       const lastWord = text.search(/\S*$/);
-      const complete = PLAIN_ENDING.test(text.slice(lastWord)) ? text : text.slice(0, lastWord);
+      const settled = PLAIN_ENDING.test(text.slice(lastWord)) ? text : text.slice(0, lastWord);
+      const leak = leaks.findPossibleLeak(settled);
+      const complete = leak < 0 ? settled : settled.slice(0, leak);
       const unsupported = scan(complete)[0];
       if (!unsupported) return complete;
       // Also drops what is attached to the detail, such as "$" or the label of a link.

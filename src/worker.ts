@@ -1,10 +1,12 @@
 /// <reference lib="webworker" />
 import {
+  AutoModel,
   AutoModelForCausalLM,
   AutoTokenizer,
   DynamicCache,
   env,
   InterruptableStoppingCriteria,
+  mean_pooling,
   Tensor,
   TextStreamer,
   type PreTrainedModel,
@@ -332,7 +334,7 @@ async function generate(request: GenerateRequest): Promise<void> {
     const prompt = current.tokenizer.apply_chat_template(
       [
         { role: 'system', content: request.systemPrompt },
-        { role: 'user', content: buildUserPrompt(request.question) },
+        { role: 'user', content: buildUserPrompt(request.question, request.earlier) },
       ],
       TEMPLATE_OPTIONS,
     ) as { input_ids: Tensor; attention_mask: Tensor };
@@ -375,6 +377,43 @@ async function generate(request: GenerateRequest): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// Embeddings
+// ---------------------------------------------------------------------------
+
+interface EmbeddingModel {
+  tokenizer: PreTrainedTokenizer;
+  model: PreTrainedModel;
+}
+
+const embeddingModels = new Map<string, Promise<EmbeddingModel>>();
+
+/** On WASM, where a model this small answers within milliseconds and needs no shaders. */
+function loadEmbeddingModel(modelId: string): Promise<EmbeddingModel> {
+  const known = embeddingModels.get(modelId);
+  if (known) return known;
+  const created = Promise.all([
+    AutoTokenizer.from_pretrained(modelId),
+    AutoModel.from_pretrained(modelId, { device: 'wasm', dtype: 'q8' }),
+  ]).then(([tokenizer, model]) => ({ tokenizer, model }));
+  embeddingModels.set(modelId, created);
+  // The next request tries again.
+  created.catch(() => embeddingModels.delete(modelId));
+  return created;
+}
+
+async function embed({ id, modelId, texts }: Extract<WorkerRequest, { type: 'embed' }>): Promise<void> {
+  try {
+    const { tokenizer, model } = await loadEmbeddingModel(modelId);
+    const inputs = tokenizer([...texts], { padding: true, truncation: true });
+    const { last_hidden_state: states } = await model(inputs);
+    const pooled = mean_pooling(states, inputs.attention_mask).normalize(2, -1);
+    post({ type: 'embeddings', id, vectors: pooled.tolist() as number[][] });
+  } catch (error) {
+    post({ type: 'embed-error', id, message: messageOf(error) });
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Messages
 // ---------------------------------------------------------------------------
 
@@ -395,6 +434,9 @@ scope.addEventListener('message', ({ data }: MessageEvent<WorkerRequest>) => {
     case 'generate':
       queuedIds.add(data.id);
       queue = queue.then(() => generate(data));
+      break;
+    case 'embed':
+      void embed(data);
       break;
     case 'abort':
       if (data.id === activeId) stopper.interrupt();

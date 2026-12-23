@@ -178,6 +178,8 @@ export interface AskOptions {
 
 export interface AskResponse {
   question: string;
+  /** Set when references such as "it" or "the second one" were replaced before searching. */
+  resolvedQuestion?: string;
   /** Final text. Replaces anything streamed through `onToken`. */
   text: string;
   source: AnswerSource;
@@ -191,6 +193,15 @@ export interface AskResponse {
   fallbackReason?: string;
   /** Set for complete SLM answers. */
   metrics?: GenerationMetrics;
+}
+
+/** One question of a conversation. Kept in memory only, and never with the text of the answer. */
+export interface ConversationTurn {
+  question: string;
+  /** With references such as "it" replaced by names. */
+  resolvedQuestion: string;
+  /** The entries that matched, best first. Empty when none did. */
+  entryIds: readonly string[];
 }
 
 /**
@@ -223,8 +234,12 @@ export type WorkerRequest =
       /** Grounded system prompt, already containing the retrieved context. */
       systemPrompt: string;
       question: string;
+      /** The question that this one follows up on. */
+      earlier?: string;
       maxNewTokens: number;
     }
+  /** Only sent to the separate worker for embeddings, never through the tab coordinator. */
+  | { type: 'embed'; id: string; modelId: string; texts: readonly string[] }
   | { type: 'abort'; id: string }
   | { type: 'clear-cache'; id: string };
 
@@ -240,6 +255,8 @@ export type WorkerEvent =
   | { type: 'token'; id: string; token: string }
   | { type: 'complete'; id: string; text: string; aborted: boolean; metrics?: GenerationMetrics }
   | { type: 'generate-error'; id: string; message: string }
+  | { type: 'embeddings'; id: string; vectors: number[][] }
+  | { type: 'embed-error'; id: string; message: string }
   | { type: 'cache-cleared'; id: string; error?: string };
 
 /** The part of `Worker` the client relies on, so tests can inject a mock. */
@@ -253,6 +270,23 @@ export interface WorkerLike {
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
+
+/** Turns texts into vectors, one per text and all of the same length. */
+export interface Embedder {
+  embed(texts: string[]): Promise<number[][]>;
+}
+
+export interface LocalEmbeddingsOptions {
+  /** A model with mean pooling and `onnx/model_quantized.onnx`. */
+  modelId?: string;
+  /**
+   * Cosine similarity from which an entry counts as related. Depends on the model, so set it
+   * when you use one that is not in `EMBEDDING_MODELS`.
+   */
+  minSimilarity?: number;
+}
+
+export type EmbeddingsConfig = boolean | LocalEmbeddingsOptions | (Embedder & { minSimilarity?: number });
 
 export interface WebSLMConfig {
   /** Facts that ground every answer. Defaults to Brandon's portfolio pack. */
@@ -280,6 +314,12 @@ export interface WebSLMConfig {
    * or `false` with a `workerFactory`, whose worker may not be meant to be shared.
    */
   shareAcrossTabs?: boolean;
+  /**
+   * Adds a small embedding model to the search, for questions that share no words with the pack.
+   * `true` uses `TaylorAI/bge-micro-v2` (17 MB) in a worker of its own. Default `false`, which
+   * downloads and runs nothing.
+   */
+  embeddings?: EmbeddingsConfig;
   /** Supply your own worker, for example a mock in tests. */
   workerFactory?: () => WorkerLike;
 }

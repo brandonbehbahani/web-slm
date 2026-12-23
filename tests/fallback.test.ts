@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { answerFromKnowledge, retrieveKnowledge } from '../src/fallback';
 import { BRANDON_PORTFOLIO_KNOWLEDGE as pack } from '../src/knowledge/portfolio';
+import { editDistance, maxEdits } from '../src/retrieval';
 import type { KnowledgePack } from '../src/types';
 
 const topId = (query: string): string | undefined => retrieveKnowledge(pack, query, 1)[0]?.entry.id;
@@ -63,6 +64,133 @@ describe('retrieveKnowledge', () => {
     };
     expect(answerFromKnowledge(other, 'What are your opening hours?').text).toContain('8 to 5');
     expect(answerFromKnowledge(other, 'Do you sell bicycles?').text).toContain('Corner Bakery');
+  });
+});
+
+describe('typos', () => {
+  it.each([
+    ['hearht', 'hearth', 1],
+    ['solitidy', 'solidity', 2],
+    ['tidepolhub', 'tidepoolhub', 1],
+    ['plase', 'place', 1],
+    ['same', 'same', 0],
+    ['', 'abc', 3],
+    ['kitten', 'sitting', 3],
+  ])('counts the edits from "%s" to "%s"', (a, b, expected) => {
+    expect(editDistance(a, b)).toBe(expected);
+    expect(editDistance(b, a)).toBe(expected);
+  });
+
+  it('gives up once a distance is over the limit', () => {
+    expect(editDistance('solidity', 'elections', 2)).toBe(3);
+    expect(editDistance('abc', 'abcdefgh', 1)).toBe(2);
+  });
+
+  it.each([[3, 0], [4, 1], [5, 1], [6, 2], [12, 2]])('allows a word of %i letters %i edits', (length, edits) => {
+    expect(maxEdits(length)).toBe(edits);
+  });
+
+  it.each([
+    ['What AWS experiance does he have?', 'skills-aws'],
+    ['Is he avalable for hire?', 'availability'],
+    ['Does he know javscript?', 'skills-fullstack'],
+    ['Brandn Behbahni skills', 'skills-overview'],
+    ['Tell me about MavniDAO', 'project-mavindao'],
+  ])('finds the entry for "%s" without a caveat', (query, expected) => {
+    expect(topId(query)).toBe(expected);
+    expect(answerFromKnowledge(pack, query).text).not.toContain("I don't have verified");
+  });
+
+  // Each is an edit or two away from a word of the pack: critical, live, hire, crime, instructor.
+  it.each(['Is he a criminal?', 'Does he love cats?', 'Is he here?', 'Did he commit a crime?', 'Any instructions?'])(
+    'does not mistake the real words in "%s" for typos',
+    (query) => expect(topId(query)).toBeUndefined(),
+  );
+
+  it('leaves codes and numbers alone', () => {
+    expect(topId('CTS2960')).toBe('education-mdc');
+    expect(topId('CTS2961')).toBeUndefined();
+  });
+});
+
+describe('synonyms', () => {
+  it.each([
+    ['Can I see his resume/CV?', 'experience-overview'],
+    ['Show me his curriculum vitae', 'experience-overview'],
+    ['Where did he go to uni?', 'education-mdc'],
+    ['What are his qualifications?', 'education-mdc'],
+    ['How do I get hold of him?', 'contact'],
+    ['What is his telephone number?', 'contact'],
+    ['What tech does he use?', 'skills-overview'],
+    ['Does he do tech support?', 'skills-it'],
+    ['Is he looking for a new position?', 'availability'],
+    ['What is his experience with React?', 'skills-fullstack'],
+  ])('understands "%s" without a caveat', (query, expected) => {
+    expect(topId(query)).toBe(expected);
+    expect(answerFromKnowledge(pack, query).text).not.toContain("I don't have verified");
+  });
+
+  it.each(['see', 'show me', 'find', 'look at', 'check', 'share', 'please give me', 'could I get', 'I would like'])(
+    'does not report "%s" as unverified',
+    (filler) => {
+      expect(answerFromKnowledge(pack, `${filler} his resume`).text).not.toContain("I don't have verified");
+    },
+  );
+
+  it.each(['rates', 'fees', 'pricing'])('says that freelance %s are not covered', (word) => {
+    const { text, citations } = answerFromKnowledge(pack, `What are his freelance ${word}?`);
+    expect(citations[0]?.id).toBe('experience-freelance');
+    expect(text).toContain(`I don't have verified information about “${word}”`);
+  });
+
+  it('does not take "pricing math" for what he charges, but still finds it in its project', () => {
+    expect(topId('What is his pricing?')).toBeUndefined();
+    const { text, citations } = answerFromKnowledge(pack, 'What pricing math does TidepoolHub use?');
+    expect(citations[0]?.id).toBe('project-tidepool-hub');
+    expect(text).not.toContain("I don't have verified");
+  });
+
+  it('only uses "who is" for a question that says nothing else', () => {
+    expect(topId('Who is Brandon?')).toBe('profile');
+    expect(topId('Who is the president of France?')).toBeUndefined();
+  });
+});
+
+describe('employers', () => {
+  it.each([
+    'Did he work at Google?',
+    'Has he worked for Google?',
+    'Was he employed by Google?',
+    'Did he have a job at Google?',
+    'Was he an engineer at Uber?',
+    'Did he work at AWS?',
+    'Did he work full time at Amazon Web Services?',
+    // "Miami" is part of an employer, but this is another one.
+    'Did he work at Miami Herald?',
+  ])('finds nothing for "%s"', (query) => {
+    expect(topId(query)).toBeUndefined();
+    expect(answerFromKnowledge(pack, query).text).toContain("I don't have verified information about that");
+  });
+
+  it.each([
+    ['Did he work at Whizara?', 'experience-whizara'],
+    ['Did he work at Gol Pumps Inc?', 'experience-gol-pumps'],
+    ['Did he work for the elections department?', 'experience-elections'],
+    ['Was he employed by Miami-Dade County?', 'experience-elections'],
+  ])('finds the real employer in "%s"', (query, expected) => {
+    expect(topId(query)).toBe(expected);
+    expect(answerFromKnowledge(pack, query).text).not.toContain("I don't have verified");
+  });
+
+  it('tells known and unknown employers in one question apart', () => {
+    const { text, citations } = answerFromKnowledge(pack, 'Did he work at Microsoft or Whizara?');
+    expect(citations[0]?.id).toBe('experience-whizara');
+    expect(text).toContain('“microsoft”');
+  });
+
+  it('still finds the project that uses the Google Maps API', () => {
+    const ids = retrieveKnowledge(pack, 'Which project uses Google Maps?', 5).map(({ entry }) => entry.id);
+    expect(ids).toContain('project-breadcrumb-miami');
   });
 });
 

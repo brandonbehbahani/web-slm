@@ -6,6 +6,7 @@ A small language model (SLM) that runs in your visitor's browser, with a chat wi
 - **Local model.** A quantized instruct model can take over in a Web Worker, on WebGPU with automatic WASM fallback. Tabs share one copy.
 - **No download where possible.** If Chrome's built-in model is ready, it is used instead.
 - **Grounded.** The model only sees facts from the knowledge pack, and answers with details that are not in those facts are replaced.
+- **Conversational.** Follow-ups such as "What is it built with?" and "Tell me about the second one" work, with and without a model.
 - **Isolated.** The widget lives in a Shadow DOM, so page and widget styles do not affect each other.
 
 ## How it works
@@ -102,7 +103,7 @@ widget.destroy();
 | `container` | `document.body` | Where the widget is attached |
 | `client` | new client | Share an existing client |
 
-Enter sends, Shift+Enter adds a line, and Escape closes the panel.
+Enter sends, Shift+Enter adds a line, and Escape closes the panel. The ↺ button starts a new chat: it clears the messages and the conversation memory.
 
 ## SDK
 
@@ -129,6 +130,8 @@ second.source; // 'slm'
 | `preload(options?)` | Downloads and starts the model. Rejects if it cannot load, or if the device has too little memory or storage; `ignoreLimits: true` loads it anyway. `downloadBuiltInAI: true` lets Chrome download its own model instead. |
 | `pausePreload()` / `resumePreload()` | Pauses and continues the download. It also continues after a closed tab or a lost connection, see [Storage](#storage). |
 | `ask(question, options?)` | Options: `onToken`, `onPreview`, `signal`, `maxNewTokens`, `instantOnly`. |
+| `getHistory()` | The questions remembered so far, with their references resolved. |
+| `clearHistory()` | Forgets the conversation, see [Follow-up questions](#follow-up-questions). |
 | `abort()` | Stops the current answer, which resolves with the checked part of the text. |
 | `getStatus()` / `subscribe(listener)` | Current state, and changes to it. |
 | `clearCache()` | Deletes downloaded model files, also unfinished ones. |
@@ -144,6 +147,7 @@ second.source; // 'slm'
 | `maxNewTokens` | `220` | Longest model answer |
 | `builtInAI` | `true` | Use Chrome's built-in model when it is ready |
 | `shareAcrossTabs` | `true` | Run the model in one tab for all tabs. `false` by default with a `workerFactory` |
+| `embeddings` | `false` | Also search by meaning, see [Search](#search) |
 | `workerFactory` | built-in worker | Supply your own worker, or a mock |
 
 The final `text` can differ from what was streamed: if generation fails or the answer is rejected, it is the knowledge pack's answer and `fallbackReason` says why.
@@ -151,6 +155,39 @@ The final `text` can differ from what was streamed: if generation fails or the a
 `onToken` only delivers text whose details were checked, so chunks can arrive a little late. `onPreview` is called once with the knowledge pack's answer if the model has shown nothing after about 400 ms. Complete model answers carry `metrics`: `promptTokens`, `outputTokens`, `ttftMs`, `tokensPerSecond` and, for the downloaded model, `cachedPrefixTokens`.
 
 Questions are cut to 2,000 characters, keeping the start and the end.
+
+### Follow-up questions
+
+The client remembers the last 8 questions and which entries answered them. "It", "that project", "tell me more", "the second one" or "#2" are replaced by names before the search, so that instant answers and models both understand them. `resolvedQuestion` in the answer shows the result.
+
+```ts
+await slm.ask('What projects has he built?');
+const answer = await slm.ask('Tell me more about the second one');
+answer.resolvedQuestion; // 'Tell me more about TidepoolHub'
+slm.clearHistory();
+```
+
+The memory belongs to the client, is never stored, and does not contain the text of answers. For a follow-up, the model also gets the question before it. If a follow-up asks mostly about things the pack has no words for, the pack answers and says so. Without a client, pass a memory yourself:
+
+```ts
+const memory = createConversationMemory(pack);
+answerFromKnowledge(pack, 'Tell me about Hearth', memory);
+answerFromKnowledge(pack, 'What is it built with?', memory);
+```
+
+### Search
+
+Entries are ranked with BM25. Typos in words the pack does not know are corrected (one edit from 4 letters, two from 6), and common synonyms such as "CV" and "résumé" are understood. Words that remain unknown are named in the answer: "I don't have verified information about “rates”, but this may help". "Did he work at …?" only matches employers from entries with the category `experience`.
+
+`embeddings: true` adds a search by meaning and merges both rankings with Reciprocal Rank Fusion. It loads `TaylorAI/bge-micro-v2` (17 MB) in a second worker with the first question or `preload()`, and holds a question up for at most 150 ms. Entries that were found by meaning alone are only used for instant answers, never given to the model. **The gain is small:** in our test it found 5 of 14 paraphrased questions instead of 3. Adding aliases to your pack helps more.
+
+```ts
+createWebSLM({ embeddings: true });
+createWebSLM({ embeddings: { modelId: 'Xenova/all-MiniLM-L6-v2' } });
+createWebSLM({ embeddings: { embed: async (texts) => myVectors(texts), minSimilarity: 0.6 } });
+```
+
+With your own `embed` function, nothing is downloaded, but the function sees the visitor's questions. Keep it on the device if you want the [privacy](#privacy-and-offline-use) described below.
 
 ### Chrome Built-in AI
 
@@ -202,8 +239,10 @@ Models this small make mistakes even with the right facts in front of them. Thes
 - Questions the pack does not cover never reach the model.
 - Entries marked `exact` (contact details, project and job lists) are always answered word for word from the pack.
 - A model answer with a URL, email, handle, number or name that is not in its facts is replaced by the pack's answer. Such details are held back while streaming.
+- Visitor text is stripped of chat-template tokens and fenced in `<visitor_question>` tags, which the instructions declare to be data.
+- A model answer that repeats its instructions, contains a delimiter or speaks as somebody else is replaced too.
 
-A wrong statement made of ordinary words can still get through, and so can an invented name that is the first word of a sentence. Mark an entry `exact` when that is not acceptable.
+The fence is a hint to the model and not a guarantee. A wrong statement made of ordinary words can still get through, for example "No, he did not work on election systems", and so can an invented name that is the first word of a sentence. Mark an entry `exact` when that is not acceptable.
 
 ## Privacy and offline use
 
@@ -221,9 +260,9 @@ WASM uses one thread unless the page is cross-origin isolated. Then it uses up t
 
 | | One thread | Isolated, 4 threads |
 | --- | --- | --- |
-| First question, 479 prompt tokens: first token | 17.8 s | 8.5 s |
-| Follow-up on the same entry, 293 of 320 tokens reused: first token | 1.3 s | 0.7 s |
-| Tokens per second after that | 5.8–6.3 | 10.0–11.5 |
+| First question, 386 prompt tokens: first token | 12.8 s | 5.7 s |
+| Another question about the same entry, 367 of 385 tokens reused: first token | 1.2 s | 0.6 s |
+| Tokens per second after that | 6.2 | 10.9–11.1 |
 
 With q4, which was the default before, one thread needed 23.0 s for the first question and wrote 1.2 tokens per second.
 
@@ -245,8 +284,18 @@ npm run dev        # demo with hot reload
 npm run typecheck
 npm test
 npm run build      # dist/index.html and dist/web-slm.js
+npm run bench      # report: bundle sizes, latency, retrieval scorecard
+npm run eval       # the same numbers against budgets, exits with 1 if one is missed
 npm run preview    # serve dist/
 ```
+
+For CI, run this on every pull request:
+
+```bash
+npm ci && npm run typecheck && npm test && npm run build && npm run eval
+```
+
+`npm run eval` (also `npm run check:budgets`) takes under a second and needs a fresh build. It checks the retrieval scorecard, a p95 below 1 ms for instant answers, at most 30 KB for the SDK with widget and 175 KB for the worker (gzip), and the prompt fence. Parts that are loaded on demand, such as the search by meaning, are not in the 30 KB.
 
 See [FEATURE_MAP.md](FEATURE_MAP.md) for the code layout, [TODO.md](TODO.md) for next steps and [AGENTS.md](AGENTS.md) for contributor rules.
 

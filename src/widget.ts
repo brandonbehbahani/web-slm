@@ -136,8 +136,16 @@ function mount(options: WebSLMWidgetOptions = {}): WebSLMWidgetHandle {
   const deviceBadge = element('span', 'badge');
   const closeButton = element('button', 'icon-button', { type: 'button', textContent: '×' });
   closeButton.setAttribute('aria-label', 'Close chat');
+  const resetButton = element('button', 'icon-button', { type: 'button', textContent: '↺' });
+  resetButton.title = 'New chat';
+  resetButton.setAttribute('aria-label', 'New chat');
   const titleRow = element('div', 'title-row');
-  titleRow.append(element('h2', 'title', { textContent: title }), deviceBadge, closeButton);
+  titleRow.append(
+    element('h2', 'title', { textContent: title }),
+    deviceBadge,
+    resetButton,
+    closeButton,
+  );
 
   const modelStatus = element('span', 'model-status');
   const modelButton = element('button', 'small-button', { type: 'button' });
@@ -284,6 +292,24 @@ function mount(options: WebSLMWidgetOptions = {}): WebSLMWidgetHandle {
     }
   }
 
+  function greet(): void {
+    addAssistantMessage(
+      options.greeting ??
+        `Hi! Ask me about ${knowledge.subject.name}. Answers come from a verified knowledge pack, and nothing you type leaves this page.`,
+    );
+  }
+
+  /** An answer in progress is stopped, and its message is gone by the time it settles. */
+  function startNewChat(): void {
+    client.abort();
+    client.clearHistory();
+    log.replaceChildren();
+    greet();
+    chips.hidden = false;
+    input.value = '';
+    input.focus({ preventScroll: true });
+  }
+
   // -- Model state ----------------------------------------------------------
 
   function renderState(state: SLMStateSnapshot): void {
@@ -354,6 +380,7 @@ function mount(options: WebSLMWidgetOptions = {}): WebSLMWidgetHandle {
   // -- Events ---------------------------------------------------------------
 
   closeButton.addEventListener('click', close);
+  resetButton.addEventListener('click', startNewChat);
   launcher.addEventListener('click', toggle);
   modelButton.addEventListener('click', onModelButton);
 
@@ -384,10 +411,7 @@ function mount(options: WebSLMWidgetOptions = {}): WebSLMWidgetHandle {
 
   // -- Start ----------------------------------------------------------------
 
-  addAssistantMessage(
-    options.greeting ??
-      `Hi! Ask me about ${knowledge.subject.name}. Answers come from a verified knowledge pack, and nothing you type leaves this page.`,
-  );
+  greet();
   const unsubscribe = client.subscribe(renderState);
   renderBusy();
   renderOpen();

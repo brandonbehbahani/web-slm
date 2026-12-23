@@ -1,3 +1,4 @@
+import { buildInstructions } from '../prompt';
 import type { KnowledgeEntry, KnowledgePack } from '../types';
 
 /**
@@ -454,9 +455,7 @@ export function buildSystemPrompt(
     : pack.entries.filter((entry) => entry.id === pack.defaultEntryId);
 
   return [
-    `You answer questions about ${name} in 1 to 3 short sentences.`,
-    'You copy facts exactly from the information you are given and add nothing else.',
-    `If the information does not answer the question, say you do not have verified information about that.`,
+    buildInstructions(name),
     '',
     'Information:',
     formatFacts(entries),

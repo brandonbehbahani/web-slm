@@ -7,6 +7,18 @@ export {
 export { BRANDON_PORTFOLIO_KNOWLEDGE, buildSystemPrompt } from './knowledge/portfolio';
 export { answerFromKnowledge, retrieveKnowledge } from './fallback';
 export {
+  createConversationMemory,
+  type ConversationMemory,
+  type ResolvedQuestion,
+} from './memory';
+export {
+  DEFAULT_EMBEDDING_MODEL_ID,
+  EMBEDDING_MODELS,
+  reciprocalRankFusion,
+  type EmbeddingModelInfo,
+} from './embeddings';
+export { buildUserPrompt, stripControlTokens } from './prompt';
+export {
   checkStorage,
   clearModelCache,
   estimateFreeStorage,

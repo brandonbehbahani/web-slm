@@ -38,6 +38,7 @@ const QUESTIONS = [
   'Tell me about Hearth',
   'Tell me about TidepoolHub',
   'What projects has he built?',
+  'Tell me more about the second one',
   'Is Brandon available for hire?',
   'How can I contact Brandon?',
 ];
@@ -141,7 +142,16 @@ function describeProgress(state: SLMStateSnapshot): string {
   return size ? `${size} download, depending on the device.` : '';
 }
 
-function renderAnswer({ tier, device, latencyMs, metrics }: AskResponse): void {
+function renderConversation(resolvedQuestion?: string): void {
+  const turns = client?.getHistory().length ?? 0;
+  byId('turns', HTMLElement).textContent = turns
+    ? `${turns} ${turns === 1 ? 'question' : 'questions'} remembered`
+    : 'Nothing remembered';
+  byId('resolved', HTMLElement).textContent = resolvedQuestion ?? 'As it was asked';
+}
+
+function renderAnswer({ tier, device, latencyMs, metrics, resolvedQuestion }: AskResponse): void {
+  renderConversation(resolvedQuestion);
   const parts = [DEVICE_LABEL[device], `${(latencyMs / 1000).toFixed(2)} s`];
   if (metrics) {
     const { ttftMs, tokensPerSecond, outputTokens } = metrics;
@@ -216,9 +226,14 @@ function mountWidget(): void {
         renderAnswer(answer);
         return answer;
       },
+      clearHistory() {
+        created.clearHistory();
+        renderConversation();
+      },
     },
   });
   created.subscribe(renderState);
+  renderConversation();
 }
 
 async function renderCapabilities(): Promise<void> {

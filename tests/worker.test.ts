@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getRuntimePaths } from '../src/ort';
+import { buildUserPrompt } from '../src/prompt';
 import type { WorkerEvent, WorkerRequest } from '../src/types';
 import { createFakeCaches, createFakeOpfs } from './opfs';
 
@@ -40,6 +41,7 @@ const fake = vi.hoisted(() => {
     failsWithReuse: false,
     failsAlways: false,
     dispose: vi.fn(async () => {}),
+    embeddingLoads: [] as object[],
   };
   return { Tensor, DynamicCache, state };
 });
@@ -68,8 +70,18 @@ vi.mock('@huggingface/transformers', () => {
         this.onTokens = options.token_callback_function;
       }
     },
+    mean_pooling: (states: object) => states,
+    AutoModel: {
+      from_pretrained: async (modelId: string, options: object) => {
+        state.embeddingLoads.push({ modelId, ...options });
+        if (modelId === 'test/broken') throw new Error('not found');
+        return async ({ texts }: { texts: string[] }) => ({
+          last_hidden_state: { normalize: () => ({ tolist: () => texts.map(({ length }) => [length, 1]) }) },
+        });
+      },
+    },
     AutoTokenizer: {
-      from_pretrained: async () => ({
+      from_pretrained: async () => Object.assign((texts: string[]) => ({ texts }), {
         // One token per character.
         apply_chat_template: (messages: { content: string }[], options: object) => {
           state.templateOptions = options;
@@ -124,9 +136,9 @@ async function load(modelId = 'test/model'): Promise<void> {
 }
 
 let nextId = 0;
-async function ask(systemPrompt: string, question: string) {
+async function ask(systemPrompt: string, question: string, earlier?: string) {
   const id = `${(nextId += 1)}`;
-  send({ type: 'generate', id, systemPrompt, question, maxNewTokens: 8 });
+  send({ type: 'generate', id, systemPrompt, question, maxNewTokens: 8, ...(earlier ? { earlier } : {}) });
   return vi.waitFor(() => {
     const event = events.find(
       (found) => 'id' in found && found.id === id && found.type !== 'token',
@@ -250,11 +262,21 @@ describe('KV cache', () => {
     await load();
     expect((await ask(FACTS, 'What?')).metrics?.cachedPrefixTokens).toBe(0);
     const second = await ask(FACTS, 'Why?');
-    const shared = `${FACTS}\nUsing only the information above, answer this question: Wh`.length;
+    const before = buildUserPrompt('Wh').indexOf('\nWh') + '\nWh'.length;
+    const shared = `${FACTS}\n`.length + before;
+    const total = `${FACTS}\n${buildUserPrompt('Why?')}`.length;
     expect(second).toMatchObject({ text: 'A server.', aborted: false });
-    expect(second.metrics).toMatchObject({ cachedPrefixTokens: shared, promptTokens: shared + 2 });
+    expect(second.metrics).toMatchObject({ cachedPrefixTokens: shared, promptTokens: total });
 
     expect((await ask('Mavin is a DAO.', 'Why?')).metrics?.cachedPrefixTokens).toBe(0);
+  });
+
+  it('still covers the facts when a follow-up brings its earlier question', async () => {
+    await start();
+    await load();
+    await ask(FACTS, 'What?');
+    const { metrics } = await ask(FACTS, 'Why?', 'What?');
+    expect(metrics?.cachedPrefixTokens).toBeGreaterThanOrEqual(`${FACTS}\n`.length);
   });
 
   it('is dropped with the model', async () => {
@@ -298,5 +320,27 @@ describe('KV cache', () => {
     await ask(FACTS, 'What?');
     await ask(FACTS, 'What?');
     expect(fake.state.runs).toEqual([0, null]);
+  });
+});
+
+describe('embeddings', () => {
+  it('are one vector per text, from a model that is loaded once', async () => {
+    fake.state.embeddingLoads = [];
+    await start();
+    send({ type: 'embed', id: 'a', modelId: 'test/embed', texts: ['one', 'three'] });
+    send({ type: 'embed', id: 'b', modelId: 'test/embed', texts: ['two'] });
+    await vi.waitFor(() => expect(events).toHaveLength(2));
+    expect(events).toEqual([
+      { type: 'embeddings', id: 'a', vectors: [[3, 1], [5, 1]] },
+      { type: 'embeddings', id: 'b', vectors: [[3, 1]] },
+    ]);
+    // `q8` is `model_quantized.onnx`.
+    expect(fake.state.embeddingLoads).toEqual([{ modelId: 'test/embed', device: 'wasm', dtype: 'q8' }]);
+  });
+
+  it('report a model that cannot be loaded', async () => {
+    await start();
+    send({ type: 'embed', id: 'a', modelId: 'test/broken', texts: ['one'] });
+    await vi.waitFor(() => expect(last('embed-error')).toMatchObject({ id: 'a', message: 'not found' }));
   });
 });

@@ -65,12 +65,12 @@ export function createBuiltInAIWorker({ allowDownload = false } = {}): WorkerLik
     }
   }
 
-  async function generate({ id, systemPrompt, question, maxNewTokens }: GenerateRequest) {
+  async function generate({ id, systemPrompt, question, earlier, maxNewTokens }: GenerateRequest) {
     const controller = new AbortController();
     const { signal } = controller;
     running.set(id, controller);
     const meter = createTokenMeter();
-    const prompt = buildUserPrompt(question);
+    const prompt = buildUserPrompt(question, earlier);
     let text = '';
     let isCreated = false;
     let session: Awaited<ReturnType<NonNullable<ReturnType<typeof getLanguageModel>>['api']['create']>> | undefined;

@@ -1,16 +1,26 @@
-import { createBuiltInAIWorker } from './builtin';
 import { clearModelCache } from './cache';
 import { checkMemory, detectBuiltInAI, getDeviceClass, getLanguageModel } from './device';
-import { answerFromKnowledge, limitQuestion, retrieveKnowledge, toCitation } from './fallback';
+import {
+  answerSearch,
+  limitQuestion,
+  recordSearch,
+  searchKnowledge,
+  toCitation,
+  type SearchResult,
+} from './fallback';
 import { createGroundingCheck } from './grounding';
+import type { HybridSearch } from './hybrid';
 import { BRANDON_PORTFOLIO_KNOWLEDGE, buildSystemPrompt, formatFacts } from './knowledge/portfolio';
+import { createConversationMemory } from './memory';
 import { getDefaultModelId, getModelInfo } from './models';
 import { canShareAcrossTabs, createTabSharedWorker } from './multitab';
+import { analyzeQuestion, indexPack, knownShare, MIN_COVERAGE } from './retrieval';
 import { requestPersistence } from './storage';
 import type {
   AskOptions,
   AskResponse,
   Citation,
+  ConversationTurn,
   GenerationMetrics,
   KnowledgeEntry,
   LoadBlock,
@@ -40,8 +50,13 @@ export interface WebSLMClient {
    * Answers with the SLM when it is ready and from the knowledge pack otherwise.
    * Questions the pack does not cover, and entries marked `exact`, never use the SLM.
    * One answer is generated at a time: a new question stops the previous one.
+   * Earlier questions are remembered, so "it" and "the second one" can refer to them.
    */
   ask(question: string, options?: AskOptions): Promise<AskResponse>;
+  /** The questions remembered so far, oldest first. They are never stored or sent anywhere. */
+  getHistory(): readonly ConversationTurn[];
+  /** Forgets the conversation, so that the next question starts a new one. */
+  clearHistory(): void;
   /** Stops the current answer, which resolves with the checked text generated so far. */
   abort(): void;
   /** Immutable snapshot; the reference only changes when the state does. */
@@ -81,6 +96,11 @@ interface PendingAnswer {
 
 const DEFAULT_TOP_K = 2;
 const DEFAULT_MAX_NEW_TOKENS = 220;
+/**
+ * Entries need this share of the best score to be given to the model. Stricter than for "Related"
+ * in instant answers: a loosely related second entry doubles the wait, and distracts a small model.
+ */
+const PROMPT_RATIO = 0.75;
 /** Long enough for a fast GPU to answer first, short enough to feel immediate. */
 const PREVIEW_DELAY_MS = 400;
 const IDLE_TIMEOUT_MS = 10_000;
@@ -153,6 +173,17 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
   let nextId = 0;
   let destroyed = false;
 
+  const memory = createConversationMemory(knowledge);
+  const embeddings = config.embeddings ?? false;
+  const hasOwnEmbedder = typeof embeddings === 'object' && 'embed' in embeddings;
+  /** Without a worker, only an embedder of the page itself can run. */
+  const canEmbed = hasOwnEmbedder || workersSupported;
+  /** The local model is a download too, so data saver holds it back until `preload()`. */
+  let mayEmbed = hasOwnEmbedder || !((config.respectSaveData ?? true) && isSaveDataEnabled());
+  let hybrid: Promise<HybridSearch | null> | null = null;
+  /** Changes with every question and every stop, so that an outdated search is dropped. */
+  let askCount = 0;
+
   const createId = (): string => `${(nextId += 1)}`;
   const isModelReady = (): boolean => state.status === 'ready' || state.status === 'generating';
 
@@ -169,6 +200,20 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
 
   function assertAlive(): void {
     if (destroyed) throw new Error('This web-slm client has been destroyed.');
+  }
+
+  /** Null when embeddings are off, which is the default. Nothing is loaded then. */
+  function getHybrid(): Promise<HybridSearch | null> | null {
+    if (!embeddings || !canEmbed || !mayEmbed) return null;
+    hybrid ??= import('./hybrid').then(
+      ({ createConfiguredSearch }) =>
+        createConfiguredSearch(indexPack(knowledge), embeddings, config.workerFactory ?? createDefaultWorker),
+      (error: unknown) => {
+        console.warn('[web-slm] Searching by meaning could not be loaded.', error);
+        return null;
+      },
+    );
+    return hybrid;
   }
 
   // -- Worker ---------------------------------------------------------------
@@ -337,10 +382,19 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
     send({ type: 'preload', modelId, ...(loadIgnoresLimits ? { ignoreLimits: true } : {}) });
   }
 
-  function startBuiltInAI(allowDownload: boolean): void {
+  /** Loaded on demand, because most browsers never use it. Null if that fails. */
+  async function loadBuiltInAI(): Promise<typeof import('./builtin') | null> {
+    try {
+      return await import('./builtin');
+    } catch (error) {
+      console.warn('[web-slm] The adapter for the built-in model could not be loaded.', error);
+      return null;
+    }
+  }
+
+  function startBuiltInAI({ createBuiltInAIWorker }: typeof import('./builtin'), allowDownload: boolean): void {
     startWorker(() => createBuiltInAIWorker({ allowDownload }));
     usesBuiltInAI = true;
-    if (allowDownload) setState({ status: 'downloading', progress: null, error: null, blocked: null });
     send({ type: 'preload', modelId });
   }
 
@@ -348,19 +402,33 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
   async function probeBuiltInAI(): Promise<void> {
     isProbing = true;
     const builtInAI = await detectBuiltInAI();
+    const adapter = builtInAI === 'available' && !destroyed ? await loadBuiltInAI() : null;
     isProbing = false;
     if (destroyed) return;
     setState({ builtInAI });
-    if (builtInAI === 'available') startBuiltInAI(false);
+    if (adapter) startBuiltInAI(adapter, false);
     else if (load) startModelWorker();
   }
 
+  /** Chrome downloads its model. Only after the visitor asked for it. */
+  async function downloadBuiltInAI(): Promise<void> {
+    setState({ status: 'downloading', progress: null, error: null, blocked: null });
+    const adapter = await loadBuiltInAI();
+    if (destroyed) return;
+    if (adapter) startBuiltInAI(adapter, true);
+    else failLoad('The adapter for the built-in model could not be loaded.');
+  }
+
   function preload(options: PreloadOptions = {}): Promise<void> {
+    if (!destroyed) {
+      mayEmbed = true;
+      void getHybrid()?.then((search) => search?.warmUp());
+    }
     return startLoad(options, true);
   }
 
   async function startLoad(
-    { ignoreLimits = false, downloadBuiltInAI = false }: PreloadOptions,
+    { ignoreLimits = false, downloadBuiltInAI: wantsBuiltInAI = false }: PreloadOptions,
     isOptIn: boolean,
   ): Promise<void> {
     assertAlive();
@@ -378,7 +446,7 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
       return load.promise;
     }
     const canDownloadBuiltInAI =
-      downloadBuiltInAI &&
+      wantsBuiltInAI &&
       (config.builtInAI ?? true) &&
       !worker &&
       (state.builtInAI === 'downloadable' || state.builtInAI === 'downloading');
@@ -390,7 +458,7 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
     load = current;
     loadIgnoresLimits = ignoreLimits;
     loadIsOptIn = isOptIn;
-    if (canDownloadBuiltInAI) startBuiltInAI(true);
+    if (canDownloadBuiltInAI) void downloadBuiltInAI();
     // The answer decides what to load. `probeBuiltInAI` continues from there.
     else if (isProbing || usesBuiltInAI) setState({ status: 'loading', error: null, blocked: null });
     else startModelWorker();
@@ -425,26 +493,28 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
 
   // -- Asking ---------------------------------------------------------------
 
-  function answerInstantly(question: string, options: AskOptions, startedAt: number): AskResponse {
-    const answer = answerFromKnowledge(knowledge, question);
+  function answerInstantly(search: SearchResult, options: AskOptions, startedAt: number): AskResponse {
+    const answer = answerSearch(search);
     const latencyMs = performance.now() - startedAt;
     options.onToken?.(answer.text, answer.text);
     return { ...answer, latencyMs };
   }
 
   function answerWithModel(
-    question: string,
+    search: SearchResult,
     entries: KnowledgeEntry[],
     options: AskOptions,
     startedAt: number,
   ): Promise<AskResponse> {
     pending?.stop();
 
+    const { asked, resolved } = search;
     const { device, tier } = state;
     const citations: Citation[] = entries.map(toCitation);
     const systemPrompt = buildSystemPrompt(knowledge, entries);
-    // Without the question and the instructions, which would vouch for whatever they mention.
-    const grounding = createGroundingCheck(`${knowledge.subject.name}\n${formatFacts(entries)}`);
+    // Without the questions and the instructions, which would vouch for whatever they mention.
+    const { name } = knowledge.subject;
+    const grounding = createGroundingCheck(`${name}\n${formatFacts(entries)}`, name);
     const id = createId();
 
     return new Promise((resolve) => {
@@ -464,13 +534,14 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
         resolve(response);
       };
       const fail = (reason: string): void => {
-        const answer = answerFromKnowledge(knowledge, question);
+        const answer = answerSearch(search);
         settle({ ...answer, latencyMs: performance.now() - startedAt, fallbackReason: reason });
       };
 
       const respond = (text: string, extra: Partial<AskResponse>): void =>
         settle({
-          question,
+          question: asked,
+          ...(resolved.question === asked ? {} : { resolvedQuestion: resolved.question }),
           text,
           source: 'slm',
           device,
@@ -499,13 +570,19 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
             fail('The model returned an empty answer.');
             return;
           }
+          if (grounding.leaksPrompt(text)) {
+            fail('The model repeated its instructions or fell out of its role.');
+            return;
+          }
           const unsupported = grounding.findUnsupported(text);
           if (unsupported.length > 0) {
             fail(`The model added unverified details: ${unsupported.join(', ')}`);
             return;
           }
           // The end of the stream was held back in case it was the start of a detail.
-          if (grounding.findUnsupported(received).length === 0) release(received);
+          if (grounding.findUnsupported(received).length === 0 && !grounding.leaksPrompt(received)) {
+            release(received);
+          }
           // `onToken` may have aborted or asked something else.
           if (!settled) respond(text, metrics ? { metrics } : {});
         },
@@ -516,7 +593,7 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
       };
       if (options.onPreview) {
         previewTimer = setTimeout(() => {
-          const preview = answerFromKnowledge(knowledge, question);
+          const preview = answerSearch(search);
           options.onPreview?.({ ...preview, latencyMs: performance.now() - startedAt });
         }, PREVIEW_DELAY_MS);
       }
@@ -528,7 +605,8 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
           type: 'generate',
           id,
           systemPrompt,
-          question: limitQuestion(question),
+          question: limitQuestion(resolved.question),
+          ...(resolved.earlier === undefined ? {} : { earlier: resolved.earlier }),
           maxNewTokens: options.maxNewTokens ?? defaultMaxNewTokens,
         });
       } catch (error) {
@@ -541,18 +619,40 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
     assertAlive();
     options.signal?.throwIfAborted();
     const startedAt = performance.now();
+    const current = (askCount += 1);
     const trimmed = question.trim();
-    if (!trimmed || options.instantOnly || !isModelReady()) {
-      return answerInstantly(trimmed, options, startedAt);
+    let search = searchKnowledge(knowledge, trimmed, memory);
+    const refining = getHybrid();
+    if (refining) {
+      search = (await (await refining)?.refine(search)) ?? search;
+      assertAlive();
+      if (current !== askCount || options.signal?.aborted) {
+        return { ...answerSearch(search), text: '', citations: [], aborted: true };
+      }
     }
-    const entries = retrieveKnowledge(knowledge, trimmed, topK).map(({ entry }) => entry);
-    // With nothing to ground it, a small model would make something up.
-    if (!entries[0] || entries[0].exact) return answerInstantly(trimmed, options, startedAt);
-    return answerWithModel(trimmed, entries, options, startedAt);
+    // Before the answer exists, because the next question may not wait for it.
+    if (trimmed) recordSearch(memory, search);
+
+    const least = (search.ranked[0]?.score ?? 0) * PROMPT_RATIO;
+    const entries = search.ranked
+      .filter(({ score }) => score >= least)
+      .slice(0, Math.max(0, topK))
+      .map(({ entry }) => entry);
+    // With nothing to ground it, a small model would make something up. That includes a
+    // follow-up whose topic is known, but which asks something the pack has no words for.
+    const { rest } = search.resolved;
+    const isCovered =
+      !search.isGuess &&
+      (rest === undefined || knownShare(search.index, analyzeQuestion(search.index, rest)) >= MIN_COVERAGE);
+    if (options.instantOnly || !isModelReady() || !entries[0] || entries[0].exact || !isCovered) {
+      return answerInstantly(search, options, startedAt);
+    }
+    return answerWithModel(search, entries, options, startedAt);
   }
 
   /** Settles right away; the worker stops at its next token. */
   function abort(): void {
+    askCount += 1;
     pending?.stop();
   }
 
@@ -576,6 +676,8 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
     abort();
     worker?.terminate();
     worker = null;
+    void hybrid?.then((search) => search?.destroy());
+    memory.clear();
     const reason = new Error('This web-slm client has been destroyed.');
     load?.reject(reason);
     load = null;
@@ -592,6 +694,8 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
     pausePreload,
     resumePreload,
     ask,
+    getHistory: () => memory.turns,
+    clearHistory: () => memory.clear(),
     abort,
     getStatus: () => state,
     subscribe(listener) {

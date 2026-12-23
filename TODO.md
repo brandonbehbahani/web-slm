@@ -2,8 +2,8 @@
 
 The engineering roadmap. Work through the phases in order; items inside a phase are independent unless they say otherwise.
 
-- Known gaps are executable. `tests/adversarial.test.ts` pins them with `it.fails` or `it.todo`. Closing a gap breaks its `it.fails` test, which then becomes a plain `it`.
-- `npm run bench` reports bundle sizes, instant-answer latency and the retrieval scorecard.
+- Known gaps are executable: pin them in `tests/adversarial.test.ts` with `it.fails` or `it.todo`. Closing a gap breaks its `it.fails` test, which then becomes a plain `it`. None are pinned at the moment.
+- `npm run bench` reports bundle sizes, instant-answer latency and the retrieval scorecard. `npm run eval` enforces budgets on them.
 - Line numbers refer to the code as of 2026-12-23, before Phase 0. Finished work is in the [run log](#run-log).
 
 ## Baseline Measurements (2026-12-23)
@@ -142,22 +142,28 @@ Result: beaten by threads (9.6 s) and by every follow-up question (0.3 to 2.3 s)
 
 ### Phase 3: Retrieval, Multi-Turn Memory & Evaluation Harness
 
-Scorecard on 2026-12-23 (`npm run bench`, small hand-written set): exact wording 6/6, typos 2/6, synonyms 3/6, multi-turn 0/4, out of scope 4/5.
+Scorecard before this phase (`npm run bench`, small hand-written set): exact wording 6/6, typos 2/6, synonyms 3/6, multi-turn 0/4, out of scope 4/5. Now all are complete, see the [run log](#run-log).
 
-- [ ] **Tolerate typos in retrieval.** `src/fallback.ts:18-43` matches exact stems, so "TidepolHub" and "Solitidy" find nothing. Move to BM25 with a bounded edit distance, applied only to words the pack does not know.
+- [x] **Tolerate typos in retrieval.** `src/fallback.ts:18-43` matches exact stems, so "TidepolHub" and "Solitidy" find nothing. Move to BM25 with a bounded edit distance, applied only to words the pack does not know.
   - Done when: typos score 6/6 with no loss in the other categories.
-- [ ] **Understand synonyms.** "Curriculum vitae", "uni" and "get hold of" find nothing. "Resume/CV" finds the right entry, but the answer opens by saying "see" is unverified, because filler words count as unknown. "Freelance rates" correctly says that rates are not covered.
+  - The edit distance alone turned "criminal" into "critical" and "love" into "live". Corrections are therefore limited to words the pack is about, and to edits that look like slips.
+- [x] **Understand synonyms.** "Curriculum vitae", "uni" and "get hold of" find nothing. "Resume/CV" finds the right entry, but the answer opens by saying "see" is unverified, because filler words count as unknown. "Freelance rates" correctly says that rates are not covered.
   - Done when: synonyms score 6/6 and the filler-word test is a plain test.
-- [ ] **Stop accidental matches.** "Did he work at Google?" returns BreadCrumbMiami, because its stack lists the Google Maps API.
-- [ ] **Optional: local embeddings** next to BM25, if lexical fixes are not enough. Weigh the extra download against the scorecard gain.
-- [ ] **Multi-turn conversation memory**, so "what is it built with?" works after a question about a project, and "tell me more about the second one" works after a list. No history is sent today. Resolve the reference before retrieval, so instant answers benefit too.
+- [x] **Stop accidental matches.** "Did he work at Google?" returns BreadCrumbMiami, because its stack lists the Google Maps API.
+  - After "work at", "employed by" and the like, only names from experience entries count.
+- [x] **Optional: local embeddings** next to BM25, if lexical fixes are not enough. Weigh the extra download against the scorecard gain.
+  - Decision: available as `embeddings: true`, off by default. The scorecard is complete without them, and the gain on harder questions is small for 17 MB: 5 of 14 instead of 3.
+- [x] **Multi-turn conversation memory**, so "what is it built with?" works after a question about a project, and "tell me more about the second one" works after a list. No history is sent today. Resolve the reference before retrieval, so instant answers benefit too.
   - Done when: multi-turn scores 4/4 and its `it.todo` entries are real tests.
-- [ ] **Fence the question.** Mark visitor text as data in the prompt and remove chat-template tokens such as `<|im_start|>`.
+- [x] **Fence the question.** Mark visitor text as data in the prompt and remove chat-template tokens such as `<|im_start|>`.
+  - The fence alone does not stop a 360M model from playing a pirate, so answers that leave the role or repeat the instructions are also replaced.
 - [ ] **Structured output.** Have the model name the entries it used, and check them. This also helps against repetition; a repetition penalty is ruled out in [AGENTS.md](AGENTS.md).
+- [ ] **Stop false denials.** SmolLM2-360M answers "Did he work on election systems?" with "No", although the facts in front of it say otherwise. The grounding check cannot see this. The old prompt has the same problem. Consider answering yes/no questions from the pack, as planned for the 135M model.
 - [ ] **Build a small answer-quality set** and run it against each supported model. The prompt was tuned on SmolLM2 only. Include the two baseline failures: the repeated TidepoolHub answer and the incomplete Hearth stack.
 - [ ] **Check the knowledge pack against the portfolio's `src/data/` automatically**, so the two cannot drift apart.
 - [ ] **Add browser tests** for the widget and worker.
-- [ ] **Set CI budgets** for bundle size, instant-answer latency and scorecard results. `npm run bench` only reports today.
+- [x] **Set CI budgets** for bundle size, instant-answer latency and scorecard results. `npm run bench` only reports today.
+  - `npm run build && npm run eval` exits with 1 when a budget is missed. There is no workflow file yet, because the token used for this work may not create one. A CI job needs `npm ci`, `npm run typecheck`, `npm test`, `npm run build` and `npm run eval`.
 
 ### Phase 4: Ship, Portfolio Integration & Packaging
 
@@ -236,3 +242,46 @@ Twelve other questions, 4 threads, at most 80 to 120 tokens, so not comparable w
 - **Offline:** with the server stopped and DevTools offline, the demo reloaded, answered from the pack, loaded SmolLM2-360M from OPFS and answered with it (first token 10.8 s, 347 tokens).
 - **Sizes:** worker 564,096 B, 161,827 B gzip (before: 554,359 B, 158,716 B). SDK 61,567 B, 23,482 B gzip (before: 56,919 B, 21,750 B). `sw.js` 1,226 B. `dist/` now also has the runtime for Safari before 26 (14,264,838 B), which is only downloaded there. The Service Worker stores about 27.5 MB (6.9 MB gzip) on the first visit to the demo.
 - Checks: `npm run typecheck` (0 errors), `npm test` (360 passed, 9 expected Phase 3 fail, 3 Phase 3 todo), `npm run build`, `npm run bench` and `npm audit` (0 vulnerabilities) pass. No console or page errors in the browser runs.
+
+### 2026-12-23: Phase 3 retrieval, memory and budgets
+
+`npm run bench`, Node 24.24.0:
+
+| | Before | After |
+| --- | --- | --- |
+| Exact wording | 6/6 | 6/6 |
+| Typos | 2/6 | 6/6 |
+| Synonyms | 3/6 | 6/6 |
+| Multi-turn | 0/4 | 4/4 |
+| Out of scope | 4/5 | 5/5 |
+| Instant answer, p95 | 0.060 ms | 0.13 to 0.16 ms (0.08 ms in the 2,000 runs of `npm run eval`) |
+| SDK and widget, gzip | 23.2 KB | 29.7 KB (budget 30) |
+| Worker, gzip | 158.0 KB | 158.6 KB (budget 175) |
+| Tests | 360 passed, 9 expected fail, 3 todo | 544 passed |
+
+The bench now also counts caveats: an answer must not open with "I don't have verified information", except for "What are his freelance rates?", which the pack does not cover. All categories are complete.
+
+- **The scorecard was used while tuning**, so 100% says little about new questions. Fourteen paraphrases that share few words with the pack ("Can he handle servers and hosting?") score 3/14 with words alone.
+- **Typo corrections**, checked against about 2,100 common words of English technical text: the edit distance alone changed 281 of them, now 33, nearly all other forms of the same word.
+- **Loaded on demand:** the search by meaning (`hybrid-*.js`) and the adapter for Chrome's built-in model (`builtin-*.js`). Without this, the SDK was over its budget. The budget does not count these two files.
+
+Embeddings in headless Chrome, one thread. The same 14 paraphrases, and 10 questions without an answer:
+
+| | Right entry | Nothing for out-of-scope questions | Until ready | Per question |
+| --- | --- | --- | --- | --- |
+| Words alone | 3/14 | 10/10 | – | 0.2 ms |
+| `TaylorAI/bge-micro-v2`, 17.4 MB | 5/14 | 10/10 | 11.6 s | 4.4 ms |
+| `Xenova/all-MiniLM-L6-v2`, 23.0 MB | 3/14 | 10/10 | 13.2 s | 8.0 ms |
+
+- **Why so little:** "What's his SSN?" is as similar to an entry (0.62 to 0.69) as many good matches, so `minSimilarity` has to be strict. The thresholds were set on these same questions.
+- **One vector per passage** puts the right entry first in 8 (bge) and 10 (MiniLM) of 14, instead of 6 with one vector per entry, before the threshold.
+
+SmolLM2-360M int8 in headless Chrome. Single runs:
+
+- **First question** ("What is Hearth built with?"), one thread: first token after 12.8 s, 386 prompt tokens (Phase 2: 17.8 s, 479 tokens). 4 threads: 5.7 s (8.0 s on the same day with the old build). The prompt is shorter although the instructions grew by 41 tokens, because loosely related entries are no longer added.
+- **Follow-ups** reuse 339 to 376 of 409 to 441 tokens: first token after 1.7 to 1.8 s on 4 threads, next to a second browser.
+- **Prompt wording** on 8 questions: old prompt 4/8, this fence 7/8, four other wordings 5 to 7/8. The one miss was the persona, which the check after generation now catches.
+- **Earlier question in the prompt** on 6 follow-ups: 2/6 with the last two questions next to the new one, 6/6 with one question ahead of the instruction, 5/6 with none.
+- **Still wrong:** "Did he work on election systems?" is answered with "No", and "When was it built?" about TidepoolHub with its libraries instead of 2026.
+- **Widget:** follow-ups, "New chat" and hostile markup checked in Chrome. No console or page errors.
+- Checks: `npm run typecheck` (0 errors), `npm test`, `npm run build`, `npm run bench` and `npm run eval` (15 of 15 gates) pass.
