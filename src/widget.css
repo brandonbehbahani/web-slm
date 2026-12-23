@@ -1,0 +1,409 @@
+/* Loaded with ?inline and scoped by the shadow root. */
+
+/*
+ * Page styles can reach the host element and beat plain :host rules, but important :host
+ * rules beat important page rules. Text styles are set on .root, which the page cannot
+ * reach, and `all: initial` there stops anything the host element would pass down.
+ *
+ * Custom properties are the exception: `all` does not reset them. The page can therefore theme the
+ * widget with `--web-slm-*`, set on the host element or anything above it.
+ */
+:host {
+  all: initial !important;
+  position: fixed !important;
+  right: 20px !important;
+  bottom: max(20px, env(safe-area-inset-bottom)) !important;
+  z-index: 2147483000 !important;
+  display: block !important;
+}
+
+:host([data-position='bottom-left']) {
+  right: auto !important;
+  left: 20px !important;
+}
+
+.root {
+  all: initial;
+  --bg: var(--web-slm-bg, rgb(15 18 24 / 0.86));
+  --surface: var(--web-slm-surface, rgb(255 255 255 / 0.055));
+  --border: var(--web-slm-border, rgb(255 255 255 / 0.11));
+  --text: var(--web-slm-text, #e8ebf0);
+  --muted: var(--web-slm-muted, #9aa3b2);
+  --accent: var(--web-slm-accent, #5eead4);
+  --accent-text: var(--web-slm-accent-text, #04211d);
+  --warn: #fbbf24;
+  --danger: #fca5a5;
+  --instant: #93c5fd;
+  --shade: rgb(0 0 0 / 0.5);
+  --radius: var(--web-slm-radius, 16px);
+  display: block;
+  color: var(--text);
+  color-scheme: dark;
+  font: 14px/1.55 var(--web-slm-font-family, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif);
+}
+
+:host([data-scheme='light']) .root {
+  --bg: var(--web-slm-bg, rgb(255 255 255 / 0.97));
+  --surface: var(--web-slm-surface, rgb(15 18 24 / 0.045));
+  --border: var(--web-slm-border, rgb(15 18 24 / 0.16));
+  --text: var(--web-slm-text, #1b2230);
+  --muted: var(--web-slm-muted, #565f6e);
+  --accent: var(--web-slm-accent, #0f766e);
+  --accent-text: var(--web-slm-accent-text, #fff);
+  --warn: #b45309;
+  --danger: #b91c1c;
+  --instant: #2563eb;
+  --shade: rgb(15 18 24 / 0.2);
+  color-scheme: light;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+button,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Launcher ---------------------------------------------------------------- */
+
+.launcher {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
+  padding: 11px 16px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg);
+  backdrop-filter: blur(18px) saturate(1.4);
+  box-shadow: 0 10px 30px color-mix(in srgb, var(--shade) 70%, transparent);
+  font-weight: 600;
+  transition: border-color 0.15s;
+}
+
+:host([data-position='bottom-left']) .launcher {
+  margin-left: 0;
+}
+
+.launcher:hover {
+  border-color: var(--accent);
+}
+
+.dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.dot[data-tone='warming'] {
+  background: var(--warn);
+  animation: pulse 1.4s ease-in-out infinite;
+}
+
+.dot[data-tone='ready'] {
+  background: var(--accent);
+}
+
+.dot[data-tone='instant'] {
+  background: var(--instant);
+}
+
+@keyframes pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+/* Panel ------------------------------------------------------------------- */
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  width: min(390px, calc(100vw - 24px));
+  height: min(600px, calc(100dvh - 104px));
+  margin-bottom: 12px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  backdrop-filter: blur(22px) saturate(1.4);
+  box-shadow: 0 24px 60px var(--shade);
+}
+
+.header {
+  padding: 13px 14px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.title-row,
+.model-row,
+.meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.title {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.badge {
+  flex: none;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.badge[data-source='slm'] {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--accent);
+}
+
+.icon-button {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: calc(var(--radius) / 2);
+  background: none;
+  color: var(--muted);
+  font-size: 18px;
+  line-height: 1;
+}
+
+.icon-button:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+
+.model-row {
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.model-status {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.small-button,
+.chip {
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) / 2);
+  background: var(--surface);
+  font-size: 12px;
+}
+
+.small-button {
+  flex: none;
+  padding: 4px 10px;
+  color: var(--text);
+}
+
+.small-button:hover,
+.chip:hover {
+  border-color: var(--accent);
+}
+
+.progress {
+  height: 3px;
+  margin-top: 9px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--border);
+}
+
+.progress-fill {
+  width: 0;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.2s linear;
+}
+
+/* Messages ---------------------------------------------------------------- */
+
+.log {
+  flex: 1;
+  min-height: 0;
+  padding: 14px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-color: var(--border) transparent;
+  scrollbar-width: thin;
+}
+
+.message + .message {
+  margin-top: 16px;
+}
+
+.message.user {
+  width: fit-content;
+  max-width: 85%;
+  margin-left: auto;
+  padding: 7px 12px;
+  border-radius: calc(var(--radius) * 0.75);
+  border-bottom-right-radius: 3px;
+  background: var(--accent);
+  color: var(--accent-text);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.body {
+  overflow-wrap: anywhere;
+}
+
+.body > * {
+  margin: 0;
+}
+
+.body > * + * {
+  margin-top: 8px;
+}
+
+.body ul {
+  padding-left: 17px;
+}
+
+.body li + li {
+  margin-top: 4px;
+}
+
+.body li::marker {
+  color: var(--muted);
+}
+
+a {
+  color: var(--accent);
+  text-underline-offset: 2px;
+}
+
+.waiting,
+.refining {
+  color: var(--muted);
+}
+
+.refining {
+  font-size: 12px;
+  animation: pulse 1.8s ease-in-out infinite;
+}
+
+.meta {
+  flex-wrap: wrap;
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 14px 12px;
+}
+
+.chip {
+  padding: 5px 10px;
+}
+
+/* Composer ---------------------------------------------------------------- */
+
+.composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.input {
+  flex: 1;
+  min-width: 0;
+  max-height: 110px;
+  padding: 8px 11px;
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) * 0.625);
+  background: var(--surface);
+  resize: none;
+  field-sizing: content;
+}
+
+.input::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+.submit {
+  flex: none;
+  min-width: 62px;
+  padding: 8px 14px;
+  border: 1px solid transparent;
+  border-radius: calc(var(--radius) * 0.625);
+  background: var(--accent);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.submit[data-mode='stop'] {
+  border-color: var(--danger);
+  background: transparent;
+  color: var(--danger);
+}
+
+@media (max-width: 480px) {
+  :host,
+  :host([data-position='bottom-left']) {
+    right: 12px !important;
+    bottom: max(12px, env(safe-area-inset-bottom)) !important;
+    left: 12px !important;
+  }
+
+  .panel {
+    width: 100%;
+  }
+
+  /* iOS zooms the page when a focused field is smaller than 16px. */
+  .input {
+    font-size: 16px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation: none !important;
+    transition: none !important;
+  }
+}

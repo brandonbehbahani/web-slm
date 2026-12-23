@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <meta
+      name="description"
+      content="web-slm runs a small language model inside the visitor's browser, with instant grounded answers while it warms up. No backend."
+    />
+    <title>web-slm — a small language model in the browser</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='4' fill='%230b0e13'/%3E%3Ccircle cx='8' cy='8' r='3.5' fill='%235eead4'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="./demo/styles.css" />
+  </head>
+  <body>
+    <header class="site-header">
+      <strong>web-slm</strong>
+      <nav>
+        <a href="#try">Try it</a>
+        <a href="#theme">Theme</a>
+        <a href="#inspector">Inspector</a>
+        <a href="#embed">Embed</a>
+        <a href="https://github.com/brandonbehbahani/web-slm">GitHub</a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="hero">
+        <h1>A small language model that runs in your visitor's browser</h1>
+        <p class="lead">
+          web-slm answers questions about your site without a backend. A knowledge pack replies
+          instantly. If the visitor chooses to load it, a quantized model takes over in a Web Worker,
+          on WebGPU or WASM.
+        </p>
+        <ol class="flow">
+          <li><b>Question</b><span>Stays on the page</span></li>
+          <li><b>Knowledge pack</b><span>Finds the relevant facts</span></li>
+          <li><b>Model ready?</b><span>If not, the facts are the answer</span></li>
+          <li><b>Web Worker</b><span>The model words the answer from those facts</span></li>
+        </ol>
+      </section>
+
+      <section id="try">
+        <h2>Try a customer question</h2>
+        <p>These open the chat widget. It is grounded in Brandon Behbahani's portfolio.</p>
+        <div class="questions" id="questions"></div>
+      </section>
+
+      <section id="theme">
+        <h2>Match your site</h2>
+        <p>Pick a theme for the widget on this page. Auto follows your system setting. Custom is a
+          few color, corner and font tokens on top of the light theme.</p>
+        <div class="buttons" id="themes" role="group" aria-label="Widget theme"></div>
+        <pre class="theme-code"><code id="theme-code"></code></pre>
+      </section>
+
+      <section id="inspector">
+        <h2>Live inspector</h2>
+        <p>The real state of the worker on this page. The model is not downloaded until you load
+          it. The page and the runtime (27 MB) are stored for offline use.</p>
+        <div class="inspector">
+          <dl class="readout">
+            <div><dt>Status</dt><dd id="status" role="status"></dd></div>
+            <div><dt>Answering from</dt><dd id="device"></dd></div>
+            <div><dt>WebGPU</dt><dd id="webgpu">Checking…</dd></div>
+            <div><dt>WASM</dt><dd id="wasm">Checking…</dd></div>
+            <div><dt>Cross-origin isolated</dt><dd id="isolated">Checking…</dd></div>
+            <div><dt>Chrome Built-in AI</dt><dd id="built-in">Checking…</dd></div>
+            <div><dt>This tab</dt><dd id="tab-role"></dd></div>
+            <div><dt>Last answer</dt><dd id="last-answer">None yet</dd></div>
+            <div><dt>Conversation</dt><dd id="turns"></dd></div>
+            <div><dt>Last question, resolved</dt><dd id="resolved"></dd></div>
+            <div><dt>KV cache</dt><dd id="kv-cache">No model answer yet</dd></div>
+            <div><dt>Recommended model</dt><dd id="recommended">Checking…</dd></div>
+            <div><dt>Stored model files</dt><dd id="cache">Checking…</dd></div>
+            <div><dt>Unfinished downloads</dt><dd id="partial">Checking…</dd></div>
+            <div><dt>Storage</dt><dd id="storage">Checking…</dd></div>
+            <div><dt>Offline</dt><dd id="offline">Checking…</dd></div>
+          </dl>
+
+          <div class="controls">
+            <label for="model">Model</label>
+            <select id="model"></select>
+
+            <progress id="progress" max="100" value="0" aria-label="Model download"></progress>
+            <p class="progress-text" id="progress-text"></p>
+
+            <div class="buttons">
+              <button type="button" class="primary" id="load">Load Local SLM</button>
+              <button type="button" id="pause">Pause</button>
+              <button type="button" id="clear">Clear cache</button>
+              <button type="button" id="built-in-download" hidden>Download Chrome's model</button>
+            </div>
+
+            <label class="toggle">
+              <input type="checkbox" id="idle" />
+              Preload when the page is idle (<code>preloadOnIdle</code>)
+            </label>
+            <label class="toggle">
+              <input type="checkbox" id="use-built-in" checked />
+              Use Chrome's built-in model when it is ready (<code>builtInAI</code>)
+            </label>
+            <label class="toggle">
+              <input type="checkbox" id="share" checked />
+              Share the model between tabs (<code>shareAcrossTabs</code>)
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <section id="embed">
+        <h2>Embed it</h2>
+        <p>
+          Run <code>npm run build</code>, copy <code>dist/</code> to <code>/web-slm/</code> on your
+          site, and add this before <code>&lt;/body&gt;</code>. Browsers only start workers from the
+          same origin, so host the files yourself.
+        </p>
+        <div class="snippet">
+          <button type="button" id="copy">Copy</button>
+          <pre><code id="snippet"></code></pre>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <p>
+        MIT licensed. Model weights come from the Hugging Face Hub, everything else from this
+        site. Questions are never sent anywhere.
+      </p>
+    </footer>
+
+    <script type="module" src="./demo/main.ts"></script>
+  </body>
+</html>
