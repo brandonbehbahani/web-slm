@@ -1,7 +1,7 @@
 import { formatBytes, getDownloadBytes } from './models';
 import type { LoadBlock, SLMDtype } from './types';
 
-/** Cache API bucket used by Transformers.js v3. Shared by the worker and the page. */
+/** Cache API bucket used by Transformers.js, which the worker sets as its `env.cacheKey`. */
 export const MODEL_CACHE_NAME = 'transformers-cache';
 
 export interface ModelCacheInfo {

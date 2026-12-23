@@ -72,7 +72,17 @@ export interface Citation {
 // Runtime state
 // ---------------------------------------------------------------------------
 
-export type SLMDevice = 'webgpu' | 'wasm' | 'fallback';
+/** `browser-native`: the browser picks the hardware for its built-in model. */
+export type SLMDevice = 'browser-native' | 'webgpu' | 'wasm' | 'fallback';
+
+/** What writes the answers: the browser's own model, the downloaded one, or the pack. */
+export type SLMTier = 'browser-native' | 'local-model' | 'instant-knowledge';
+
+/** State of Chrome's built-in model (`LanguageModel`). Only `available` needs no download. */
+export type BuiltInAIStatus = 'available' | 'downloadable' | 'downloading' | 'unavailable';
+
+/** `leader` runs the model for all tabs, `follower` uses the leader's. */
+export type TabRole = 'leader' | 'follower' | 'standalone';
 
 export type SLMDtype = 'q4f16' | 'q4';
 
@@ -101,12 +111,18 @@ export interface SLMStateSnapshot {
   status: SLMStatus;
   /** Device answers come from right now: `fallback` until the model is ready. */
   device: SLMDevice;
+  tier: SLMTier;
+  /** Null without a downloaded model. */
   dtype: SLMDtype | null;
   modelId: string;
   progress: SLMProgress | null;
   error: string | null;
   /** Set while a device limit, and not a failure, keeps the model from loading. */
   blocked: LoadBlock | null;
+  /** Null until the browser has answered, which is right away where there is no such API. */
+  builtInAI: BuiltInAIStatus | null;
+  /** `standalone` until the model is loaded, and wherever tabs do not share it. */
+  tabRole: TabRole;
 }
 
 /** Why a load was refused. `preload({ ignoreLimits: true })` loads the model anyway. */
@@ -121,6 +137,11 @@ export interface LoadBlock {
 export interface PreloadOptions {
   /** Skip the memory and storage checks, for example after the visitor confirmed. */
   ignoreLimits?: boolean;
+  /**
+   * Let Chrome download its built-in model if it is `downloadable`. It takes many gigabytes
+   * of disk space, so only pass this after the visitor asked for it, from a click handler.
+   */
+  downloadBuiltInAI?: boolean;
 }
 
 export type SLMStateListener = (state: SLMStateSnapshot) => void;
@@ -157,6 +178,7 @@ export interface AskResponse {
   text: string;
   source: AnswerSource;
   device: SLMDevice;
+  tier: SLMTier;
   latencyMs: number;
   citations: Citation[];
   /** True when generation was stopped early. `text` is then partial, possibly empty. */
@@ -167,7 +189,10 @@ export interface AskResponse {
   metrics?: GenerationMetrics;
 }
 
-/** Measured in the worker, in model tokens. */
+/**
+ * Measured where the model runs, in model tokens. The built-in model does not always report its
+ * tokens; then `promptTokens` is estimated from the length and `outputTokens` counts chunks.
+ */
 export interface GenerationMetrics {
   promptTokens: number;
   /** Includes the token that ends the answer. */
@@ -176,6 +201,8 @@ export interface GenerationMetrics {
   ttftMs: number | null;
   /** Rate after the first token. Null with fewer than two tokens. */
   tokensPerSecond: number | null;
+  /** Prompt tokens taken from the previous prompt instead of being processed again. */
+  cachedPrefixTokens?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -201,8 +228,11 @@ export type WorkerEvent =
   | { type: 'progress'; progress: SLMProgress }
   /** Downloads are finished and the runtime session is being created. */
   | { type: 'loading' }
-  | { type: 'ready'; modelId: string; device: Exclude<SLMDevice, 'fallback'>; dtype: SLMDtype }
-  | { type: 'load-error'; message: string; blocked?: LoadBlock }
+  | { type: 'ready'; modelId: string; device: Exclude<SLMDevice, 'fallback'>; dtype: SLMDtype | null }
+  /** `unavailable`: no worker can run here, so trying again is pointless. */
+  | { type: 'load-error'; message: string; blocked?: LoadBlock; unavailable?: boolean }
+  /** Sent by the tab coordinator, not by the worker itself. */
+  | { type: 'tab-role'; role: TabRole }
   | { type: 'token'; id: string; token: string }
   | { type: 'complete'; id: string; text: string; aborted: boolean; metrics?: GenerationMetrics }
   | { type: 'generate-error'; id: string; message: string }
@@ -233,6 +263,16 @@ export interface WebSLMConfig {
   topK?: number;
   /** Default 220. */
   maxNewTokens?: number;
+  /**
+   * Use Chrome's built-in model when it is ready to run. It is never downloaded without
+   * `preload({ downloadBuiltInAI: true })`. Default `true`.
+   */
+  builtInAI?: boolean;
+  /**
+   * Load the model in one tab and let the other tabs of this origin use it. Default `true`,
+   * or `false` with a `workerFactory`, whose worker may not be meant to be shared.
+   */
+  shareAcrossTabs?: boolean;
   /** Supply your own worker, for example a mock in tests. */
   workerFactory?: () => WorkerLike;
 }

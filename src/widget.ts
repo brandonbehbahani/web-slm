@@ -34,6 +34,7 @@ export interface WebSLMWidgetHandle {
 type Tone = 'idle' | 'warming' | 'ready' | 'instant';
 
 const DEVICE_LABEL: Record<SLMDevice, string> = {
+  'browser-native': 'Chrome Built-in AI',
   webgpu: 'WebGPU',
   wasm: 'WASM',
   fallback: 'Instant Knowledge',
@@ -69,8 +70,9 @@ function describeLauncher(status: SLMStateSnapshot['status']): { tone: Tone; lab
 
 function describeModel(state: SLMStateSnapshot): string {
   const { progress } = state;
-  const amount = progress?.total
-    ? ` ${Math.round(progress.percent)}% of ${formatBytes(progress.total)}`
+  // The browser does not tell the size of its built-in model.
+  const amount = progress
+    ? ` ${Math.round(progress.percent)}%${progress.total ? ` of ${formatBytes(progress.total)}` : ''}`
     : '';
   switch (state.status) {
     case 'idle': {
@@ -85,7 +87,10 @@ function describeModel(state: SLMStateSnapshot): string {
       return `Download paused${amount ? ` at${amount}` : ''}`;
     case 'ready':
     case 'generating':
-      return 'The model runs on your device.';
+      if (state.tier === 'browser-native') return "Your browser's built-in model runs on your device.";
+      return state.tabRole === 'follower'
+        ? 'The model runs on your device, in another tab.'
+        : 'The model runs on your device.';
     case 'error':
       if (state.blocked) return `${state.blocked.message} Instant answers still work.`;
       return `Model failed to load. Instant answers still work. (${state.error ?? 'Unknown error'})`;
@@ -94,7 +99,8 @@ function describeModel(state: SLMStateSnapshot): string {
   }
 }
 
-function describeSource({ source, device }: AskResponse): string {
+function describeSource({ source, device, tier }: AskResponse): string {
+  if (tier === 'browser-native') return DEVICE_LABEL[device];
   return source === 'slm' ? `Local SLM · ${DEVICE_LABEL[device]}` : 'Instant Knowledge';
 }
 

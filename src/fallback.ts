@@ -209,6 +209,7 @@ export function answerFromKnowledge(pack: KnowledgePack, query: string): AskResp
     text,
     source: 'instant-knowledge',
     device: 'fallback',
+    tier: 'instant-knowledge',
     latencyMs: performance.now() - startedAt,
     citations: cited.map(toCitation),
   });

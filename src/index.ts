@@ -13,6 +13,12 @@ export {
   inspectModelCache,
   type ModelCacheInfo,
 } from './cache';
-export { checkMemory, detectCapabilities, type DeviceCapabilities } from './device';
+export {
+  checkMemory,
+  detectBuiltInAI,
+  detectCapabilities,
+  getWasmThreads,
+  type DeviceCapabilities,
+} from './device';
 export { DEFAULT_MODEL_ID, SUPPORTED_MODELS, type ModelInfo } from './models';
 export type * from './types';

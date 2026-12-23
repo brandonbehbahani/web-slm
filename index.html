@@ -57,6 +57,11 @@
             <div><dt>Answering from</dt><dd id="device"></dd></div>
             <div><dt>WebGPU</dt><dd id="webgpu">Checking…</dd></div>
             <div><dt>WASM</dt><dd id="wasm">Checking…</dd></div>
+            <div><dt>Cross-origin isolated</dt><dd id="isolated">Checking…</dd></div>
+            <div><dt>Chrome Built-in AI</dt><dd id="built-in">Checking…</dd></div>
+            <div><dt>This tab</dt><dd id="tab-role"></dd></div>
+            <div><dt>Last answer</dt><dd id="last-answer">None yet</dd></div>
+            <div><dt>KV cache</dt><dd id="kv-cache">No model answer yet</dd></div>
             <div><dt>Model cache</dt><dd id="cache">Checking…</dd></div>
           </dl>
 
@@ -71,11 +76,20 @@
               <button type="button" class="primary" id="load">Load Local SLM</button>
               <button type="button" id="pause">Pause</button>
               <button type="button" id="clear">Clear cache</button>
+              <button type="button" id="built-in-download" hidden>Download Chrome's model</button>
             </div>
 
             <label class="toggle">
               <input type="checkbox" id="idle" />
               Preload when the page is idle (<code>preloadOnIdle</code>)
+            </label>
+            <label class="toggle">
+              <input type="checkbox" id="use-built-in" checked />
+              Use Chrome's built-in model when it is ready (<code>builtInAI</code>)
+            </label>
+            <label class="toggle">
+              <input type="checkbox" id="share" checked />
+              Share the model between tabs (<code>shareAcrossTabs</code>)
             </label>
           </div>
         </div>

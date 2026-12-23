@@ -98,16 +98,26 @@ Small changes, no new dependencies.
 
 Baseline to beat: first token in 11.9 s and 14.6 s on single-threaded WASM.
 
-- [ ] **Move to Transformers.js v4.** The v3 line pulls in versions of `sharp` and `tar` that `npm audit` flags. They are used only in Node and are not part of the browser bundle. Check the cache bucket name in `src/cache.ts`, the `env.remoteHost` fetch gate and the `forward` patch, which all rely on v3 behaviour.
+Result: beaten by threads (9.6 s) and by every follow-up question (0.3 to 2.3 s), but **not** by the first question on one thread, which got slower with v4 (13.5 s to 23.4 s). See "Win back single-threaded WASM speed" below.
+
+- [x] **Move to Transformers.js v4.** The v3 line pulls in versions of `sharp` and `tar` that `npm audit` flags. They are used only in Node and are not part of the browser bundle. Check the cache bucket name in `src/cache.ts`, the `env.remoteHost` fetch gate and the `forward` patch, which all rely on v3 behaviour.
   - Done when: `npm audit` is clean, the worker is no larger than 219,996 B gzip, and a real-browser run gives equal or better answers.
-- [ ] **Chrome `LanguageModel` as Tier 0.** Detect it with `LanguageModel.availability()` in `src/device.ts:20-44` and prefer it when it is ready. Confirm where the API is exposed first: if it is missing in workers, this tier has to run from the client. Never start Chrome's own model download without the visitor asking. The same prompt and grounding check apply.
+  - Verified: 0 vulnerabilities, worker 158,716 B gzip (from 221,301 B), same answer to the Hearth question. v4 keeps its own reference to `fetch`, so the download gate moved to `env.fetch`. The runtime file grew to 26.9 MB (from 21.6 MB).
+- [x] **Chrome `LanguageModel` as Tier 0.** Detect it with `LanguageModel.availability()` in `src/device.ts:20-44` and prefer it when it is ready. Confirm where the API is exposed first: if it is missing in workers, this tier has to run from the client. Never start Chrome's own model download without the visitor asking. The same prompt and grounding check apply.
   - Done when: a supported Chrome answers without downloading weights, and every other browser behaves as today.
-- [ ] **Reuse the KV cache.** `src/worker.ts:264-273` processes the full prompt again on every turn, which dominates the wait for the first token. Keep `past_key_values` for the longest shared token prefix. The facts change with each question, so only the fixed instructions are shared at first; follow-up questions about the same entry gain the most (needs multi-turn, Phase 3).
+  - Verified with a stand-in for `LanguageModel` in real Chrome. The API is missing in workers, so it runs from the client. The test machine reports `unavailable`, so Gemini Nano itself has not been tried yet.
+- [x] **Reuse the KV cache.** `src/worker.ts:264-273` processes the full prompt again on every turn, which dominates the wait for the first token. Keep `past_key_values` for the longest shared token prefix. The facts change with each question, so only the fixed instructions are shared at first; follow-up questions about the same entry gain the most (needs multi-turn, Phase 3).
   - Done when: a second question about the same entry starts measurably sooner, with identical output.
-- [ ] **Decide on threads for WASM.** Without COOP and COEP there is no `SharedArrayBuffer`. Options: document the headers for hosts that can set them, add the headers with a Service Worker on GitHub Pages, or accept one thread and give those visitors a smaller model. Isolation can break third-party embeds on the host page, so keep it opt-in.
+  - Verified: 293 of 320 tokens reused, first token after 0.9 s instead of 5.1 s (4 threads), identical text.
+- [x] **Decide on threads for WASM.** Without COOP and COEP there is no `SharedArrayBuffer`. Options: document the headers for hosts that can set them, add the headers with a Service Worker on GitHub Pages, or accept one thread and give those visitors a smaller model. Isolation can break third-party embeds on the host page, so keep it opt-in.
   - Done when: threaded and single-threaded runs are measured on the same machine and the choice is written down in the README.
-- [ ] **Share one model between tabs.** Use a `SharedWorker` where it works, or a leader tab with Web Locks and `BroadcastChannel`. Check WebGPU support in shared workers on each browser first.
+  - Decision: documented headers, opt-in, never set by web-slm. Without them it runs on one thread.
+- [x] **Share one model between tabs.** Use a `SharedWorker` where it works, or a leader tab with Web Locks and `BroadcastChannel`. Check WebGPU support in shared workers on each browser first.
   - Done when: a second tab answers without loading a second copy, and closing the first tab does not break it.
+  - Decision: Web Locks and `BroadcastChannel`. `SharedWorker` has no WebGPU in several browsers and is missing in Chrome on Android.
+- [ ] **Win back single-threaded WASM speed.** ONNX Runtime 1.31, which v4 needs, runs q4 weights slower on the CPU than the 1.22 in v3: 24.1 s instead of 13.4 s for 480 prompt tokens, about 780 ms instead of 525 ms per token. 1.31.1 and 1.33.0-dev decode at the same speed. Graph optimization levels, the runtime without asyncify, and processing the prompt in chunks do not help. Probably [onnxruntime#33795](https://github.com/microsoft/onnxruntime/issues/33795): `MatMulNBits` has no WASM kernel.
+  - Lead: `model_quantized.onnx` (int8, 365 MB, smaller than q4) took 172 ms per token and 17.9 s for the prompt on the same runtime. Its answers have not been checked.
+  - Done when: the first question on one thread starts within 13.5 s, with equal answers.
 - [x] **Recognise software GPUs.** `src/device.ts` accepts any adapter. Read `adapter.info` and treat a software adapter as "no WebGPU".
 
 ### Phase 2: Resilient Storage, Mobile Safety & Model Tiering
@@ -164,3 +174,25 @@ Scorecard on 2026-12-23 (`npm run bench`, small hand-written set): exact wording
 - Added the instant preview, software GPU detection, memory and storage limits, `MessageChannel` yielding and token metrics.
 - Checks: `npm run typecheck` (0 errors), `npm test` (205 passed, 9 expected Phase 3 fail, 3 Phase 3 todo), `npm run build`, and `npm run bench` all pass.
 - Headless Chrome verification on `dist/` (0 console/page errors): software GPU detected (`webgpu: false, softwareGpuDetected: true`), 100k-word DoS finished in `5.1 ms` (671 chars output, down from 13.6 s / 689,511 chars), Shadow DOM widget Q&A passed, and real `SmolLM2-360M-Instruct` WASM run confirmed progressive preview (`previewFired: true`), real token metrics (`promptTokens: 479`, `outputTokens: 8`, `ttftMs: 13,349.5 ms`, `1.58 tok/s`), and `MessageChannel` mid-generation abort (`aborted: true` in `0.1 ms`).
+
+### 2026-12-23: Phase 1 runtime, tiers and throughput
+
+Same machine as the baseline, headless Chrome 157, `dist/`, SmolLM2-360M q4 from the cache. Single runs, not averages.
+
+- **Transformers.js 4.3.2.** `npm audit`: 0 vulnerabilities (3 high before). Worker 554,359 B, 158,716 B gzip (v3: 891,460 B, 221,301 B). Main-thread SDK 56,919 B, 21,750 B gzip (before: 47,932 B, 18,395 B). ONNX runtime 26,861,777 B, 6,690,348 B gzip (before: 21,596,019 B, 5,087,104 B).
+- **Tier 0**, **tab sharing**, **KV cache** and **WASM threads** as described in [FEATURE_MAP.md](FEATURE_MAP.md).
+
+| Question | Reused tokens | One thread: first token, rate | 4 threads: first token, rate |
+| --- | --- | --- | --- |
+| Transformers.js v3: What is Hearth built with? | – | 13.48 s, 1.60 tok/s | – |
+| What is Hearth built with? (first) | 0 of 479 | 23.43 s, 1.14 tok/s | 9.63 s, 3.55 tok/s |
+| What does Hearth do? (follow-up) | 293 of 320 | 2.33 s, 1.18 tok/s | 0.92 s, 3.83 tok/s |
+| What does Hearth do? (first) | 0 of 320 | – | 5.13 s, 3.78 tok/s |
+| What is Hearth built with? (repeated) | 478 of 479 | 0.97 s, 1.15 tok/s | 0.29 s, 3.75 tok/s |
+
+- **Regression:** the first question on one thread is about 74% slower than with v3, because of the newer ONNX Runtime. Follow-ups and threads more than make up for it; a single question on GitHub Pages does not.
+- **Two tabs** (isolated): the second tab was ready as a follower in 2 ms with one worker in total, answered through the leader, and aborted in the middle of the prompt. After the leader closed, the open question was answered from the pack in 80 ms, and the follower had taken over and loaded the model in 2.5 s.
+- **Tier 0** with a stand-in for `LanguageModel`: badge "Chrome Built-in AI", no worker started, an invented number never reached the screen.
+- **Pause** held a real download at 5.2 MB, and resuming continued it.
+- **WebGPU** on SwiftShader, with the software GPU check disabled in a copy of the build: v4 loads and answers, and reused 105 of 106 tokens (first token 3.1 s instead of 20.9 s). No real GPU has been measured.
+- Checks: `npm run typecheck` (0 errors), `npm test` (281 passed, 9 expected Phase 3 fail, 3 Phase 3 todo), `npm run build`, `npm run bench` and `npm audit` pass. No console or page errors in any of the browser runs.

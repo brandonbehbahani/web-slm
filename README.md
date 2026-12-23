@@ -3,7 +3,8 @@
 A small language model (SLM) that runs in your visitor's browser, with a chat widget to talk to it. There is no backend.
 
 - **Instant answers.** A local knowledge pack answers right away, before any model is downloaded.
-- **Local model.** A quantized instruct model can take over in a Web Worker, on WebGPU with automatic WASM fallback.
+- **Local model.** A quantized instruct model can take over in a Web Worker, on WebGPU with automatic WASM fallback. Tabs share one copy.
+- **No download where possible.** If Chrome's built-in model is ready, it is used instead.
 - **Grounded.** The model only sees facts from the knowledge pack, and answers with details that are not in those facts are replaced.
 - **Isolated.** The widget lives in a Shadow DOM, so page and widget styles do not affect each other.
 
@@ -13,7 +14,7 @@ A small language model (SLM) that runs in your visitor's browser, with a chat wi
  Page (main thread)                                  Dedicated Web Worker
 ┌────────────────────────────────────────────┐      ┌───────────────────────────┐
 │ WebSLMWidget (Shadow DOM)                  │      │ worker.ts                 │
-│        │ ask()                             │      │  Transformers.js v3       │
+│        │ ask()                             │      │  Transformers.js v4       │
 │        ▼                                   │      │  WebGPU (q4f16 or q4)     │
 │ WebSLMClient ──► retrieveKnowledge(pack)   │      │   └─ falls back to        │
 │        │                                   │      │  WASM (q4)                │
@@ -29,6 +30,16 @@ A small language model (SLM) that runs in your visitor's browser, with a chat wi
                                                                   │ model files
                                                     Hugging Face Hub ─► Cache API
 ```
+
+The client prefers the first tier that is ready:
+
+| Tier | Runs | `tier` / `device` |
+| --- | --- | --- |
+| 0. Chrome Built-in AI | In the browser, through `LanguageModel` on the page | `browser-native` / `browser-native` |
+| 1. Downloaded model | In the worker, on WebGPU or WASM | `local-model` / `webgpu`, `wasm` |
+| 2. Instant Knowledge | On the page | `instant-knowledge` / `fallback` |
+
+All tiers get the same facts, and all model answers go through the same check.
 
 ## Quickstart
 
@@ -115,7 +126,7 @@ second.source; // 'slm'
 
 | Method | |
 | --- | --- |
-| `preload(options?)` | Downloads and starts the model. Rejects if it cannot load, or if the device has too little memory or storage; `ignoreLimits: true` loads it anyway. |
+| `preload(options?)` | Downloads and starts the model. Rejects if it cannot load, or if the device has too little memory or storage; `ignoreLimits: true` loads it anyway. `downloadBuiltInAI: true` lets Chrome download its own model instead. |
 | `pausePreload()` / `resumePreload()` | Pauses and continues the download. |
 | `ask(question, options?)` | Options: `onToken`, `onPreview`, `signal`, `maxNewTokens`, `instantOnly`. |
 | `abort()` | Stops the current answer, which resolves with the checked part of the text. |
@@ -131,13 +142,31 @@ second.source; // 'slm'
 | `respectSaveData` | `true` | Skip the idle download when data saver is on |
 | `topK` | `2` | Most knowledge entries given to the model |
 | `maxNewTokens` | `220` | Longest model answer |
+| `builtInAI` | `true` | Use Chrome's built-in model when it is ready |
+| `shareAcrossTabs` | `true` | Run the model in one tab for all tabs. `false` by default with a `workerFactory` |
 | `workerFactory` | built-in worker | Supply your own worker, or a mock |
 
 The final `text` can differ from what was streamed: if generation fails or the answer is rejected, it is the knowledge pack's answer and `fallbackReason` says why.
 
-`onToken` only delivers text whose details were checked, so chunks can arrive a little late. `onPreview` is called once with the knowledge pack's answer if the model has shown nothing after about 400 ms. Complete model answers carry `metrics`: `promptTokens`, `outputTokens`, `ttftMs` and `tokensPerSecond`.
+`onToken` only delivers text whose details were checked, so chunks can arrive a little late. `onPreview` is called once with the knowledge pack's answer if the model has shown nothing after about 400 ms. Complete model answers carry `metrics`: `promptTokens`, `outputTokens`, `ttftMs`, `tokensPerSecond` and, for the downloaded model, `cachedPrefixTokens`.
 
 Questions are cut to 2,000 characters, keeping the start and the end.
+
+### Chrome Built-in AI
+
+The client calls `LanguageModel.availability()` once. If the answer is `available`, the built-in model answers from then on, without a `preload()`. In any other state it is left alone: web-slm never starts Chrome's own download, which takes many gigabytes of disk space, unless you call `preload({ downloadBuiltInAI: true })` from a click handler. The state is in `getStatus().builtInAI`.
+
+If the built-in model fails, the question is answered from the pack, and the next `preload()` loads the downloaded model. Set `builtInAI: false` to always use the downloaded one.
+
+### Several tabs
+
+The first tab that loads the model becomes the leader and runs it. Other tabs on the same origin send it their questions and get the streamed answer back; they need their own `preload()` call, which then finishes at once. When the leader closes, crashes or stops responding, the next tab takes over and loads the weights from the cache. `getStatus().tabRole` tells which is which.
+
+This uses Web Locks and a `BroadcastChannel`, not a `SharedWorker`: shared workers have no WebGPU in several browsers and are missing in Chrome on Android. Where either API is missing, every tab runs its own model. Only the leader can pause the download.
+
+### Repeated prompts
+
+The worker keeps the attention states (KV cache) of the last prompt. A question about the same entry only has to process the part that differs, and starts much sooner; see [Performance](#performance). Questions about other entries only share the fixed instructions.
 
 ### Device limits
 
@@ -162,13 +191,35 @@ A wrong statement made of ordinary words can still get through, and so can an in
 
 ## Privacy and offline use
 
-Questions and answers stay on the page. Loading the model fetches files from the Hugging Face Hub and the ONNX runtime from jsDelivr, so those services see an ordinary download request.
+Questions and answers stay in the browser. Tabs of your site that share a model exchange them directly, without a server. Loading the model fetches files from the Hugging Face Hub and the ONNX runtime from jsDelivr, so those services see an ordinary download request.
 
 Instant answers need no network. Model weights are kept in the browser's Cache API, but this project does not yet make the page itself or the runtime available offline.
 
 ## Performance
 
-WebGPU is strongly recommended. WASM uses a single thread unless the page is cross-origin isolated (COOP and COEP headers), which GitHub Pages cannot set. Expect to wait several seconds or more for a WASM answer to begin.
+WebGPU is strongly recommended. Expect to wait for a WASM answer to begin, in particular the first one.
+
+### Threads for WASM
+
+WASM uses one thread unless the page is cross-origin isolated. Then it uses up to four. Measured on 2026-12-23 on the same machine (8 vCPU Linux, headless Chrome 157, SmolLM2-360M q4), single runs:
+
+| | One thread | Isolated, 4 threads |
+| --- | --- | --- |
+| First question, 479 prompt tokens: first token | 23.4 s | 9.6 s |
+| Follow-up on the same entry, 293 of 320 tokens reused: first token | 2.3 s | 0.9 s |
+| Same question again, 478 of 479 tokens reused: first token | 1.0 s | 0.3 s |
+| Tokens per second after that | 1.1–1.2 | 3.5–3.8 |
+
+To turn it on, serve the page **and** the files in `dist/` with these headers:
+
+```
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Embedder-Policy: require-corp
+```
+
+**Recommendation:** set them if you control the server and the page has no third-party embeds. Leave them out otherwise. They apply to the whole page: images, scripts and iframes from other origins stop loading unless they opt in, and popups such as login or payment windows lose their connection to the page. web-slm therefore never turns isolation on by itself. The model and runtime downloads work with these headers.
+
+GitHub Pages cannot set headers, so pages there use one thread. Nothing has to be configured either way.
 
 ## Development
 

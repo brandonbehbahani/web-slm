@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { checkStorage, estimateFreeStorage } from '../src/cache';
-import { checkMemory, detectCapabilities, planLoadTargets } from '../src/device';
+import { checkMemory, detectCapabilities, getWasmThreads, planLoadTargets } from '../src/device';
 import { DEFAULT_MODEL_ID, getDownloadBytes } from '../src/models';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -41,6 +41,26 @@ describe('detectCapabilities', () => {
   it('reports no GPU without an adapter', async () => {
     stubAdapter(null);
     expect(await detectCapabilities()).toMatchObject({ webgpu: false, softwareGpuDetected: false });
+  });
+});
+
+describe('getWasmThreads', () => {
+  it.each([
+    ['one without isolation', false, 8, 1],
+    ['four at most', true, 8, 4],
+    ['all cores of a small device', true, 2, 2],
+    ['two when the browser hides the number of cores', true, undefined, 2],
+  ])('uses %s', async (_name, crossOriginIsolated, hardwareConcurrency, expected) => {
+    vi.stubGlobal('crossOriginIsolated', crossOriginIsolated);
+    vi.stubGlobal('navigator', { hardwareConcurrency });
+    expect(getWasmThreads()).toBe(expected);
+    expect(await detectCapabilities()).toMatchObject({ crossOriginIsolated, wasmThreads: expected });
+  });
+
+  it('uses one when SharedArrayBuffer is missing', () => {
+    vi.stubGlobal('crossOriginIsolated', true);
+    vi.stubGlobal('SharedArrayBuffer', undefined);
+    expect(getWasmThreads()).toBe(1);
   });
 });
 

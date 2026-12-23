@@ -1,9 +1,11 @@
+import { createBuiltInAIWorker } from './builtin';
 import { clearModelCache } from './cache';
-import { checkMemory } from './device';
+import { checkMemory, detectBuiltInAI, getLanguageModel } from './device';
 import { answerFromKnowledge, limitQuestion, retrieveKnowledge, toCitation } from './fallback';
 import { createGroundingCheck } from './grounding';
 import { BRANDON_PORTFOLIO_KNOWLEDGE, buildSystemPrompt, formatFacts } from './knowledge/portfolio';
 import { DEFAULT_MODEL_ID } from './models';
+import { canShareAcrossTabs, createTabSharedWorker } from './multitab';
 import type {
   AskOptions,
   AskResponse,
@@ -26,7 +28,8 @@ export interface WebSLMClient {
    * cannot load. Calling it again joins the load in progress, resumes a paused one,
    * or retries after an error. An explicit call is honoured even with data saver on.
    * Rejects without downloading, and sets `blocked` in the state, on devices with too little
-   * memory or storage. `ignoreLimits` skips that check.
+   * memory or storage. `ignoreLimits` skips that check. Where Chrome's built-in model is ready,
+   * it is used without a download, even before this is called.
    */
   preload(options?: PreloadOptions): Promise<void>;
   /** Pauses the download, or cancels a scheduled idle preload. */
@@ -82,6 +85,14 @@ const PREVIEW_DELAY_MS = 400;
 const IDLE_TIMEOUT_MS = 10_000;
 const IDLE_FALLBACK_DELAY_MS = 2_000;
 
+/** State without a model that can answer. */
+const NOT_READY = {
+  device: 'fallback',
+  tier: 'instant-knowledge',
+  dtype: null,
+  progress: null,
+} as const satisfies Partial<SLMStateSnapshot>;
+
 const createDefaultWorker = (): WorkerLike =>
   // Vite needs this exact shape to bundle the worker.
   new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
@@ -114,17 +125,26 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
 
   const listeners = new Set<SLMStateListener>();
   const cacheRequests = new Map<string, Deferred<void>>();
+  const sharesTabs = config.shareAcrossTabs ?? !config.workerFactory;
   let state: SLMStateSnapshot = {
     status: workersSupported ? 'idle' : 'fallback-only',
     device: 'fallback',
+    tier: 'instant-knowledge',
     dtype: null,
     modelId,
     progress: null,
     error: workersSupported ? null : 'Web Workers are not available in this environment.',
     blocked: null,
+    builtInAI: null,
+    tabRole: 'standalone',
   };
+  /** Runs the model: a real worker, one shared with other tabs, or the built-in model. */
   let worker: WorkerLike | null = null;
+  let usesBuiltInAI = false;
+  /** True while the browser is asked about its built-in model. */
+  let isProbing = false;
   let load: Deferred<void> | null = null;
+  let loadIgnoresLimits = false;
   let pending: PendingAnswer | null = null;
   let cancelIdle: (() => void) | null = null;
   let nextId = 0;
@@ -154,9 +174,14 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
     worker?.postMessage(message);
   }
 
-  function startWorker(): void {
+  function createModelWorker(): WorkerLike {
+    const create = config.workerFactory ?? createDefaultWorker;
+    return sharesTabs && canShareAcrossTabs() ? createTabSharedWorker(modelId, create) : create();
+  }
+
+  function startWorker(create: () => WorkerLike): void {
     if (worker) return;
-    const created = (config.workerFactory ?? createDefaultWorker)();
+    const created = create();
     // Late events from a worker that has been replaced are ignored.
     created.addEventListener('message', (event) => {
       if (worker === created) handleEvent(event.data);
@@ -172,27 +197,45 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
     worker = created;
   }
 
-  /** Discards the worker and everything waiting on it. The next preload starts afresh. */
-  function dropWorker(reason: string): void {
+  function discardWorker(reason: string): void {
     worker?.terminate();
     worker = null;
+    usesBuiltInAI = false;
     for (const request of cacheRequests.values()) request.reject(new Error(reason));
     cacheRequests.clear();
+  }
+
+  /** Discards the worker and everything waiting on it. The next preload starts afresh. */
+  function dropWorker(reason: string): void {
+    discardWorker(reason);
     failLoad(reason);
     pending?.fail(reason);
+  }
+
+  /** The downloaded model takes over, but only if somebody asked for it. */
+  function dropBuiltInAI(reason: string): void {
+    discardWorker(reason);
+    pending?.fail(reason);
+    if (!workersSupported) {
+      load?.reject(new Error(reason));
+      load = null;
+    }
+    setState({
+      ...NOT_READY,
+      status: workersSupported ? 'idle' : 'fallback-only',
+      error: null,
+    });
+    void detectBuiltInAI().then((builtInAI) => {
+      if (!destroyed) setState({ builtInAI });
+    });
+    if (load) startModelWorker();
+    else schedulePreload();
   }
 
   function failLoad(message: string, blocked: LoadBlock | null = null): void {
     const failed = load;
     load = null;
-    setState({
-      status: 'error',
-      device: 'fallback',
-      dtype: null,
-      progress: null,
-      error: message,
-      blocked,
-    });
+    setState({ ...NOT_READY, status: 'error', error: message, blocked });
     failed?.reject(new Error(message));
   }
 
@@ -206,23 +249,33 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
         });
         break;
       case 'loading':
-        setState({ status: 'loading' });
+        // Also follows `ready`, when the tab that ran the model is gone.
+        setState({ ...NOT_READY, progress: state.progress, status: 'loading' });
+        break;
+      case 'tab-role':
+        setState({ tabRole: event.role });
         break;
       case 'ready': {
         const finished = load;
         load = null;
+        cancelIdlePreload();
         setState({
-          status: 'ready',
+          status: pending ? 'generating' : 'ready',
           device: event.device,
+          tier: usesBuiltInAI ? 'browser-native' : 'local-model',
           dtype: event.dtype,
           progress: null,
           error: null,
+          blocked: null,
+          ...(usesBuiltInAI ? { builtInAI: 'available' } : {}),
         });
         finished?.resolve();
         break;
       }
       case 'load-error':
-        failLoad(event.message, event.blocked);
+        if (usesBuiltInAI) dropBuiltInAI(event.message);
+        else if (event.unavailable) giveUp(event.message);
+        else failLoad(event.message, event.blocked);
         break;
       case 'token':
         if (pending?.id === event.id) pending.receive(event.token);
@@ -254,10 +307,55 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
     return wasScheduled;
   }
 
-  async function preload({ ignoreLimits = false }: PreloadOptions = {}): Promise<void> {
+  /** For example a cross-origin worker script or a strict CSP. Retrying cannot help. */
+  function giveUp(message: string): void {
+    const failed = load;
+    load = null;
+    discardWorker(message);
+    setState({ ...NOT_READY, status: 'fallback-only', error: message, blocked: null });
+    failed?.reject(new Error(message));
+  }
+
+  function startModelWorker(): void {
+    const lowMemory = loadIgnoresLimits ? null : checkMemory();
+    if (lowMemory) {
+      failLoad(lowMemory.message, lowMemory);
+      return;
+    }
+    try {
+      startWorker(createModelWorker);
+    } catch (error) {
+      giveUp(`The model worker could not start: ${messageOf(error)}`);
+      return;
+    }
+    setState({ status: 'downloading', progress: null, error: null, blocked: null });
+    send({ type: 'preload', modelId, ...(loadIgnoresLimits ? { ignoreLimits: true } : {}) });
+  }
+
+  function startBuiltInAI(allowDownload: boolean): void {
+    startWorker(() => createBuiltInAIWorker({ allowDownload }));
+    usesBuiltInAI = true;
+    if (allowDownload) setState({ status: 'downloading', progress: null, error: null, blocked: null });
+    send({ type: 'preload', modelId });
+  }
+
+  /** The built-in model needs no download, so it is used as soon as it is known to be ready. */
+  async function probeBuiltInAI(): Promise<void> {
+    isProbing = true;
+    const builtInAI = await detectBuiltInAI();
+    isProbing = false;
+    if (destroyed) return;
+    setState({ builtInAI });
+    if (builtInAI === 'available') startBuiltInAI(false);
+    else if (load) startModelWorker();
+  }
+
+  async function preload({
+    ignoreLimits = false,
+    downloadBuiltInAI = false,
+  }: PreloadOptions = {}): Promise<void> {
     assertAlive();
     cancelIdlePreload();
-    if (state.status === 'fallback-only') throw new Error(state.error ?? 'The SLM is unavailable.');
     if (isModelReady()) return;
     if (load) {
       if (state.status === 'paused') {
@@ -266,25 +364,22 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
       }
       return load.promise;
     }
-
-    const lowMemory = ignoreLimits ? null : checkMemory();
-    if (lowMemory) {
-      failLoad(lowMemory.message, lowMemory);
-      throw new Error(lowMemory.message);
+    const canDownloadBuiltInAI =
+      downloadBuiltInAI &&
+      (config.builtInAI ?? true) &&
+      !worker &&
+      (state.builtInAI === 'downloadable' || state.builtInAI === 'downloading');
+    if (state.status === 'fallback-only' && !isProbing && !canDownloadBuiltInAI) {
+      throw new Error(state.error ?? 'The SLM is unavailable.');
     }
 
-    try {
-      startWorker();
-    } catch (error) {
-      // For example a cross-origin worker script or a strict CSP. Retrying cannot help.
-      const message = `The model worker could not start: ${messageOf(error)}`;
-      setState({ status: 'fallback-only', error: message, blocked: null });
-      throw new Error(message);
-    }
     const current = defer<void>();
     load = current;
-    setState({ status: 'downloading', progress: null, error: null, blocked: null });
-    send({ type: 'preload', modelId, ...(ignoreLimits ? { ignoreLimits } : {}) });
+    loadIgnoresLimits = ignoreLimits;
+    if (canDownloadBuiltInAI) startBuiltInAI(true);
+    // The answer decides what to load. `probeBuiltInAI` continues from there.
+    else if (isProbing || usesBuiltInAI) setState({ status: 'loading', error: null, blocked: null });
+    else startModelWorker();
     return current.promise;
   }
 
@@ -302,6 +397,12 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
     } else if (wasScheduled) {
       setState({ status: 'paused' });
     }
+  }
+
+  function schedulePreload(): void {
+    if (!config.preloadOnIdle || !workersSupported) return;
+    const blockedBySaveData = (config.respectSaveData ?? true) && isSaveDataEnabled();
+    if (!blockedBySaveData) cancelIdle = onIdle(preloadInBackground);
   }
 
   function resumePreload(): void {
@@ -325,7 +426,7 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
   ): Promise<AskResponse> {
     pending?.stop();
 
-    const { device } = state;
+    const { device, tier } = state;
     const citations: Citation[] = entries.map(toCitation);
     const systemPrompt = buildSystemPrompt(knowledge, entries);
     // Without the question and the instructions, which would vouch for whatever they mention.
@@ -359,6 +460,7 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
           text,
           source: 'slm',
           device,
+          tier,
           latencyMs: performance.now() - startedAt,
           citations,
           ...extra,
@@ -467,10 +569,9 @@ export function createWebSLM(config: WebSLMConfig = {}): WebSLMClient {
     cacheRequests.clear();
   }
 
-  if (config.preloadOnIdle && workersSupported) {
-    const blockedBySaveData = (config.respectSaveData ?? true) && isSaveDataEnabled();
-    if (!blockedBySaveData) cancelIdle = onIdle(preloadInBackground);
-  }
+  if ((config.builtInAI ?? true) && getLanguageModel()) void probeBuiltInAI();
+  else state = { ...state, builtInAI: 'unavailable' };
+  schedulePreload();
 
   return {
     preload,

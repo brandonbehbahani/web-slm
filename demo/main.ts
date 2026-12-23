@@ -1,12 +1,18 @@
 import {
   BRANDON_PORTFOLIO_KNOWLEDGE,
+  createWebSLM,
   DEFAULT_MODEL_ID,
   detectCapabilities,
   inspectModelCache,
   SUPPORTED_MODELS,
   WebSLMWidget,
+  type AskResponse,
+  type BuiltInAIStatus,
+  type SLMDevice,
   type SLMStateSnapshot,
   type SLMStatus,
+  type TabRole,
+  type WebSLMClient,
   type WebSLMWidgetHandle,
 } from '../src/index';
 import { describeDownloadSize, formatBytes } from '../src/models';
@@ -42,6 +48,26 @@ const STATUS_LABEL: Record<SLMStatus, string> = {
   'fallback-only': 'Instant answers only',
 };
 
+const DEVICE_LABEL: Record<SLMDevice, string> = {
+  'browser-native': 'Chrome Built-in AI',
+  webgpu: 'WebGPU',
+  wasm: 'WASM',
+  fallback: 'Knowledge pack',
+};
+
+const BUILT_IN_LABEL: Record<BuiltInAIStatus, string> = {
+  available: 'Available, no download needed',
+  downloadable: 'Supported, but not downloaded',
+  downloading: 'Being downloaded by Chrome',
+  unavailable: 'Not available',
+};
+
+const TAB_ROLE_LABEL: Record<TabRole, string> = {
+  leader: 'Leader, runs the model for all tabs',
+  follower: 'Follower, uses the model of another tab',
+  standalone: 'Standalone',
+};
+
 function byId<T extends HTMLElement>(id: string, type: new () => T): T {
   const node = document.getElementById(id);
   if (!(node instanceof type)) throw new Error(`Missing #${id}`);
@@ -58,9 +84,13 @@ const loadButton = byId('load', HTMLButtonElement);
 const pauseButton = byId('pause', HTMLButtonElement);
 const clearButton = byId('clear', HTMLButtonElement);
 const idleToggle = byId('idle', HTMLInputElement);
+const builtInDownloadButton = byId('built-in-download', HTMLButtonElement);
+const builtInToggle = byId('use-built-in', HTMLInputElement);
+const shareToggle = byId('share', HTMLInputElement);
 const copyButton = byId('copy', HTMLButtonElement);
 
 let widget: WebSLMWidgetHandle;
+let client: WebSLMClient | undefined;
 let lastStatus: SLMStatus | null = null;
 
 async function refreshCache(): Promise<void> {
@@ -80,6 +110,8 @@ function describeProgress(state: SLMStateSnapshot): string {
   if (state.error) return state.error;
   if (state.progress) {
     const { loaded, total, percent } = state.progress;
+    // The browser does not tell the size of its built-in model.
+    if (!total) return `${percent.toFixed(0)}%`;
     return `${percent.toFixed(0)}% · ${formatBytes(loaded)} of ${formatBytes(total)}`;
   }
   if (state.status === 'ready' || state.status === 'generating') return 'Loaded into memory.';
@@ -87,12 +119,34 @@ function describeProgress(state: SLMStateSnapshot): string {
   return size ? `${size} download, depending on the device.` : '';
 }
 
+function renderAnswer({ tier, device, latencyMs, metrics }: AskResponse): void {
+  const parts = [DEVICE_LABEL[device], `${(latencyMs / 1000).toFixed(2)} s`];
+  if (metrics) {
+    const { ttftMs, tokensPerSecond, outputTokens } = metrics;
+    if (ttftMs !== null) parts.push(`first token ${(ttftMs / 1000).toFixed(2)} s`);
+    if (tokensPerSecond !== null) parts.push(`${tokensPerSecond.toFixed(2)} tok/s`);
+    parts.push(`${outputTokens} tokens`);
+  }
+  byId('last-answer', HTMLElement).textContent = parts.join(' · ');
+
+  if (!metrics) return;
+  const { cachedPrefixTokens, promptTokens } = metrics;
+  byId('kv-cache', HTMLElement).textContent =
+    cachedPrefixTokens === undefined
+      ? tier === 'browser-native'
+        ? 'Managed by the browser'
+        : 'Not reported'
+      : `Reused ${cachedPrefixTokens} of ${promptTokens} prompt tokens`;
+}
+
 function renderState(state: SLMStateSnapshot): void {
-  const { status, device, dtype } = state;
+  const { status, device, dtype, builtInAI, tabRole } = state;
   statusText.textContent = STATUS_LABEL[status];
   statusText.dataset.status = status;
-  deviceText.textContent =
-    device === 'fallback' ? 'Knowledge pack' : `${device === 'webgpu' ? 'WebGPU' : 'WASM'} (${dtype})`;
+  deviceText.textContent = `${DEVICE_LABEL[device]}${dtype ? ` (${dtype})` : ''}`;
+  // The status of the browser itself comes from `renderCapabilities`, also when it is not used.
+  if (builtInAI && builtInToggle.checked) renderBuiltInAI(builtInAI);
+  byId('tab-role', HTMLElement).textContent = TAB_ROLE_LABEL[tabRole];
 
   const isLoaded = status === 'ready' || status === 'generating';
   progress.value = isLoaded || status === 'loading' ? 100 : (state.progress?.percent ?? 0);
@@ -115,25 +169,51 @@ function renderState(state: SLMStateSnapshot): void {
   }
 }
 
-/** The model is fixed per client, so changing a setting mounts a new widget. */
+function renderBuiltInAI(status: BuiltInAIStatus): void {
+  byId('built-in', HTMLElement).textContent = BUILT_IN_LABEL[status];
+  builtInDownloadButton.hidden = status !== 'downloadable' || !builtInToggle.checked;
+}
+
+/** The settings are fixed per client, so changing one mounts a new widget. */
 function mountWidget(): void {
   widget?.destroy();
+  client?.destroy();
   lastStatus = null;
-  widget = WebSLMWidget.mount({
+  const created = createWebSLM({
     modelId: modelSelect.value,
     preloadOnIdle: idleToggle.checked,
+    builtInAI: builtInToggle.checked,
+    shareAcrossTabs: shareToggle.checked,
   });
-  widget.client.subscribe(renderState);
+  client = created;
+  widget = WebSLMWidget.mount({
+    client: {
+      ...created,
+      async ask(question, options) {
+        const answer = await created.ask(question, options);
+        renderAnswer(answer);
+        return answer;
+      },
+    },
+  });
+  created.subscribe(renderState);
 }
 
 async function renderCapabilities(): Promise<void> {
-  const { webgpu, softwareGpuDetected, shaderF16, wasm } = await detectCapabilities();
+  const { webgpu, softwareGpuDetected, shaderF16, wasm, wasmThreads, crossOriginIsolated, builtInAI } =
+    await detectCapabilities();
   byId('webgpu', HTMLElement).textContent = webgpu
     ? `Available${shaderF16 ? ', with shader-f16' : ', without shader-f16'}`
     : softwareGpuDetected
       ? 'Software renderer only, not used'
       : 'Not available';
-  byId('wasm', HTMLElement).textContent = wasm ? 'Available' : 'Not available';
+  byId('wasm', HTMLElement).textContent = wasm
+    ? `Available, ${wasmThreads} ${wasmThreads === 1 ? 'thread' : 'threads'}`
+    : 'Not available';
+  byId('isolated', HTMLElement).textContent = crossOriginIsolated
+    ? 'Yes'
+    : 'No, so WASM cannot use more threads';
+  renderBuiltInAI(builtInAI);
 }
 
 for (const model of SUPPORTED_MODELS) {
@@ -152,6 +232,15 @@ for (const question of QUESTIONS) {
 byId('snippet', HTMLElement).textContent = EMBED_SNIPPET;
 
 modelSelect.addEventListener('change', mountWidget);
+builtInToggle.addEventListener('change', () => {
+  mountWidget();
+  void renderCapabilities();
+});
+shareToggle.addEventListener('change', mountWidget);
+builtInDownloadButton.addEventListener('click', () => {
+  // Failures are shown through the state.
+  client?.preload({ downloadBuiltInAI: true }).catch(() => {});
+});
 idleToggle.addEventListener('change', () => {
   // Unticking must not throw away a model that is loading or loaded.
   if (idleToggle.checked && widget.client.getStatus().status === 'idle') mountWidget();

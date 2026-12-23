@@ -1,4 +1,4 @@
-import type { LoadBlock, SLMDtype } from './types';
+import type { BuiltInAIStatus, LoadBlock, SLMDtype } from './types';
 
 export interface DeviceCapabilities {
   /** A hardware GPU. Software renderers do not count: they are slower than WASM. */
@@ -8,6 +8,12 @@ export interface DeviceCapabilities {
   /** Half-precision shaders, required by the q4f16 weights. */
   shaderF16: boolean;
   wasm: boolean;
+  /** The page has COOP and COEP headers, which `SharedArrayBuffer` needs. */
+  crossOriginIsolated: boolean;
+  /** Threads the WASM runtime will use. */
+  wasmThreads: number;
+  /** Always `unavailable` in workers, which do not see this API. */
+  builtInAI: BuiltInAIStatus;
 }
 
 export interface LoadTarget {
@@ -53,9 +59,31 @@ async function isSoftwareAdapter(adapter: AdapterLike): Promise<boolean> {
   }
 }
 
+const MAX_WASM_THREADS = 4;
+
+const isIsolated = (): boolean => globalThis.crossOriginIsolated === true;
+
+/** More than one thread needs shared memory. Asking for it without isolation would throw. */
+export function getWasmThreads(): number {
+  if (!isIsolated() || typeof SharedArrayBuffer === 'undefined') return 1;
+  return Math.min(MAX_WASM_THREADS, navigator.hardwareConcurrency || 2);
+}
+
 /** Works on the main thread and in workers. Never throws. */
 export async function detectCapabilities(): Promise<DeviceCapabilities> {
-  const wasm = typeof WebAssembly === 'object';
+  const [gpu, builtInAI] = await Promise.all([detectGpu(), detectBuiltInAI()]);
+  return {
+    ...gpu,
+    wasm: typeof WebAssembly === 'object',
+    crossOriginIsolated: isIsolated(),
+    wasmThreads: getWasmThreads(),
+    builtInAI,
+  };
+}
+
+async function detectGpu(): Promise<
+  Pick<DeviceCapabilities, 'webgpu' | 'softwareGpuDetected' | 'shaderF16'>
+> {
   let softwareGpuDetected = false;
   try {
     if (typeof navigator !== 'undefined' && 'gpu' in navigator) {
@@ -64,21 +92,23 @@ export async function detectCapabilities(): Promise<DeviceCapabilities> {
         softwareGpuDetected = await isSoftwareAdapter(adapter);
         if (!softwareGpuDetected) {
           const shaderF16 = adapter.features.has('shader-f16');
-          return { webgpu: true, softwareGpuDetected, shaderF16, wasm };
+          return { webgpu: true, softwareGpuDetected, shaderF16 };
         }
       }
     }
   } catch {
     // Treat a failing adapter request as "no WebGPU".
   }
-  return { webgpu: false, softwareGpuDetected, shaderF16: false, wasm };
+  return { webgpu: false, softwareGpuDetected, shaderF16: false };
 }
 
 /**
  * Targets to try in order. GPUs without shader-f16 cannot run q4f16, so they get
  * q4, which is also the file the WASM attempt needs: a failure costs no extra download.
  */
-export function planLoadTargets(capabilities: DeviceCapabilities): LoadTarget[] {
+export function planLoadTargets(
+  capabilities: Pick<DeviceCapabilities, 'webgpu' | 'shaderF16' | 'wasm'>,
+): LoadTarget[] {
   const targets: LoadTarget[] = [];
   if (capabilities.webgpu) {
     targets.push({ device: 'webgpu', dtype: capabilities.shaderF16 ? 'q4f16' : 'q4' });
@@ -86,6 +116,80 @@ export function planLoadTargets(capabilities: DeviceCapabilities): LoadTarget[] 
   if (capabilities.wasm) targets.push({ device: 'wasm', dtype: 'q4' });
   return targets;
 }
+
+// ---------------------------------------------------------------------------
+// Chrome's built-in model
+// ---------------------------------------------------------------------------
+
+export interface LanguageModelSession {
+  prompt(input: string, options?: { signal?: AbortSignal }): Promise<string>;
+  promptStreaming?(input: string, options?: { signal?: AbortSignal }): ReadableStream<string>;
+  /** Tokens in the session so far. Named `inputUsage` before Chrome 148. */
+  contextUsage?: number;
+  inputUsage?: number;
+  measureContextUsage?(input: string): Promise<number>;
+  measureInputUsage?(input: string): Promise<number>;
+  destroy(): void;
+}
+
+export interface LanguageModelCreateOptions {
+  initialPrompts?: { role: 'system' | 'user' | 'assistant'; content: string }[];
+  signal?: AbortSignal;
+  monitor?: (monitor: EventTarget) => void;
+}
+
+export interface LanguageModelApi {
+  availability(options?: object): Promise<string>;
+  create(options?: LanguageModelCreateOptions): Promise<LanguageModelSession>;
+}
+
+/** Has to be the same for `availability()` and `create()`, or the first says nothing about the second. */
+export const BUILT_IN_AI_LANGUAGES = {
+  expectedInputs: [{ type: 'text', languages: ['en'] }],
+  expectedOutputs: [{ type: 'text', languages: ['en'] }],
+};
+
+/** `ai.languageModel` is the name from before the API was standardised. */
+export function getLanguageModel(): { api: LanguageModelApi; legacy: boolean } | null {
+  const scope = globalThis as {
+    LanguageModel?: LanguageModelApi;
+    ai?: { languageModel?: LanguageModelApi };
+  };
+  if (typeof scope.LanguageModel?.availability === 'function') {
+    return { api: scope.LanguageModel, legacy: false };
+  }
+  const old = scope.ai?.languageModel;
+  return typeof old?.availability === 'function' ? { api: old, legacy: true } : null;
+}
+
+/** The first call can wait for a browser component that never answers. */
+const AVAILABILITY_TIMEOUT_MS = 3_000;
+
+/** Only looks: `availability()` never starts a download. Never throws. */
+export async function detectBuiltInAI(): Promise<BuiltInAIStatus> {
+  const model = getLanguageModel();
+  if (!model) return 'unavailable';
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const status = await Promise.race([
+      model.api.availability(BUILT_IN_AI_LANGUAGES),
+      new Promise<string>((resolve) => {
+        timer = setTimeout(resolve, AVAILABILITY_TIMEOUT_MS, 'unavailable');
+      }),
+    ]);
+    return status === 'available' || status === 'downloadable' || status === 'downloading'
+      ? status
+      : 'unavailable';
+  } catch {
+    return 'unavailable';
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Memory
+// ---------------------------------------------------------------------------
 
 const LOW_MEMORY_GB = 2;
 

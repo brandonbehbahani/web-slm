@@ -1,15 +1,21 @@
 /// <reference lib="webworker" />
 import {
+  AutoModelForCausalLM,
+  AutoTokenizer,
+  DynamicCache,
   env,
   InterruptableStoppingCriteria,
-  pipeline,
+  Tensor,
   TextStreamer,
+  type PreTrainedModel,
+  type PreTrainedTokenizer,
   type ProgressInfo,
-  type TextGenerationPipeline,
 } from '@huggingface/transformers';
-import { checkStorage, clearModelCache } from './cache';
-import { detectCapabilities, planLoadTargets, type LoadTarget } from './device';
+import { checkStorage, clearModelCache, MODEL_CACHE_NAME } from './cache';
+import { detectCapabilities, getWasmThreads, planLoadTargets, type LoadTarget } from './device';
+import { createPrefixCache, type KVData, type ReusedPrefix } from './kvcache';
 import { createTokenMeter } from './metrics';
+import { buildUserPrompt } from './prompt';
 import type { LoadBlock, WorkerEvent, WorkerRequest } from './types';
 import { yieldToMessages } from './yield';
 
@@ -20,6 +26,9 @@ import { yieldToMessages } from './yield';
 
 env.allowLocalModels = false;
 env.useBrowserCache = true;
+env.cacheKey = MODEL_CACHE_NAME;
+// Set explicitly: the runtime's own default uses only half of the cores.
+if (env.backends.onnx.wasm) env.backends.onnx.wasm.numThreads = getWasmThreads();
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 const post = (event: WorkerEvent): void => scope.postMessage(event);
@@ -50,13 +59,12 @@ const downloadGate = {
   },
 };
 
-const originalFetch = scope.fetch.bind(scope);
-scope.fetch = async (input, init) => {
-  const url = input instanceof Request ? input.url : String(input);
-  if (!url.startsWith(env.remoteHost)) return originalFetch(input, init);
+// Transformers.js keeps its own reference to `fetch`, so replacing the global has no effect.
+env.fetch = async (input, init) => {
+  if (!String(input).startsWith(env.remoteHost)) return fetch(input, init);
 
   await downloadGate.opened;
-  const response = await originalFetch(input, init);
+  const response = await fetch(input, init);
   if (!response.ok || !response.body) return response;
 
   const reader = response.body.getReader();
@@ -136,27 +144,18 @@ function createProgressTracker() {
 interface LoadedModel {
   modelId: string;
   target: LoadTarget;
-  generator: TextGenerationPipeline;
+  tokenizer: PreTrainedTokenizer;
+  model: PreTrainedModel;
 }
 
 let loaded: LoadedModel | null = null;
 let loading: Promise<void> | null = null;
 
-/** `pipeline` is overloaded per task, which TypeScript cannot resolve in reasonable time. */
-const createGenerator = pipeline as unknown as (
-  task: 'text-generation',
-  modelId: string,
-  options: LoadTarget & { progress_callback: (info: ProgressInfo) => void },
-) => Promise<TextGenerationPipeline>;
-
 /**
  * WASM inference resolves through microtasks only, so an `abort` message would wait
  * until generation is over. Yielding a macrotask before each step lets it through.
  */
-function yieldBetweenSteps(generator: TextGenerationPipeline): void {
-  const model = generator.model as unknown as {
-    forward: (inputs: unknown) => Promise<unknown>;
-  };
+function yieldBetweenSteps(model: PreTrainedModel): void {
   const forward = model.forward.bind(model);
   model.forward = async (inputs) => {
     await yieldToMessages();
@@ -169,22 +168,22 @@ async function loadTarget(
   target: LoadTarget,
   onProgress: (info: ProgressInfo) => void,
 ): Promise<LoadedModel> {
-  const generator = await createGenerator('text-generation', modelId, {
-    ...target,
-    progress_callback: onProgress,
-  });
+  const [tokenizer, model] = await Promise.all([
+    AutoTokenizer.from_pretrained(modelId, { progress_callback: onProgress }),
+    AutoModelForCausalLM.from_pretrained(modelId, { ...target, progress_callback: onProgress }),
+  ]);
   if (target.device === 'wasm') {
-    yieldBetweenSteps(generator);
+    yieldBetweenSteps(model);
   } else {
     try {
       // Compiles the shaders now and proves that this GPU can really run the model.
-      await generator([{ role: 'user', content: 'Hi' }], { max_new_tokens: 1 });
+      await model.generate({ ...tokenizer('Hi'), max_new_tokens: 1 });
     } catch (error) {
-      await generator.dispose();
+      await model.dispose();
       throw error;
     }
   }
-  return { modelId, target, generator };
+  return { modelId, target, tokenizer, model };
 }
 
 /** Refusing to download is not a failure of the device, so the page is told the difference. */
@@ -196,8 +195,9 @@ class LoadBlockedError extends Error {
 
 async function load(modelId: string, ignoreLimits: boolean): Promise<void> {
   if (loaded && loaded.modelId !== modelId) {
-    await loaded.generator.dispose();
+    await loaded.model.dispose();
     loaded = null;
+    prefixCache.reset();
   }
   if (!loaded) {
     const targets = planLoadTargets(await detectCapabilities());
@@ -245,6 +245,41 @@ const abortedIds = new Set<string>();
 let activeId: string | null = null;
 let queue: Promise<void> = Promise.resolve();
 
+/** States stay on the CPU between questions, so that they do not take up GPU memory. */
+const prefixCache = createPrefixCache<Tensor>({
+  read: async (tensor) => (await tensor.ort_tensor.getData()) as KVData,
+  create: (type, data, dims) => new Tensor(type as Tensor['type'], data as Tensor['data'], dims),
+});
+
+/**
+ * Runs the model on a tokenized prompt, continuing after the reused prefix if there is one.
+ * `cache` receives the states of the whole run.
+ */
+async function runModel(
+  { tokenizer, model }: LoadedModel,
+  prompt: { input_ids: Tensor; attention_mask: Tensor },
+  cache: DynamicCache | null,
+  maxNewTokens: number,
+  onText: (text: string) => void,
+  onTokens: (count: number) => void,
+): Promise<void> {
+  await model.generate({
+    ...prompt,
+    max_new_tokens: maxNewTokens,
+    // Greedy and without a repetition penalty: the penalty also counts prompt tokens, so
+    // it steers the model away from copying the supplied facts.
+    do_sample: false,
+    streamer: new TextStreamer(tokenizer, {
+      skip_prompt: true,
+      skip_special_tokens: true,
+      callback_function: onText,
+      token_callback_function: (tokens: bigint[]) => onTokens(tokens.length),
+    }),
+    stopping_criteria: stopper,
+    ...(cache ? { past_key_values: cache } : {}),
+  });
+}
+
 async function generate(request: GenerateRequest): Promise<void> {
   const { id } = request;
   queuedIds.delete(id);
@@ -259,45 +294,49 @@ async function generate(request: GenerateRequest): Promise<void> {
 
   activeId = id;
   stopper.reset();
+  const meter = createTokenMeter();
+  let text = '';
+  let hasOutput = false;
+  const onText = (token: string): void => {
+    if (!token) return;
+    text += token;
+    post({ type: 'token', id, token });
+  };
+  const onTokens = (count: number): void => {
+    hasOutput = true;
+    meter.addOutput(count);
+  };
+  let cache: DynamicCache | null = null;
+
   try {
-    const { generator } = loaded;
-    let text = '';
-    const meter = createTokenMeter();
-    const streamer = new TextStreamer(generator.tokenizer, {
-      skip_prompt: true,
-      skip_special_tokens: true,
-      callback_function: (token: string) => {
-        if (!token) return;
-        text += token;
-        post({ type: 'token', id, token });
-      },
-      token_callback_function: (tokens: bigint[]) => meter.addOutput(tokens.length),
-    });
-    // The first call carries the prompt, which `skip_prompt` hides from the callbacks.
-    const put = streamer.put.bind(streamer);
-    streamer.put = (value) => {
-      meter.addPrompt(value[0]?.length ?? 0);
-      streamer.put = put;
-      put(value);
-    };
-    const options = {
-      max_new_tokens: request.maxNewTokens,
-      // Greedy and without a repetition penalty: the penalty also counts prompt tokens, so
-      // it steers the model away from copying the supplied facts.
-      do_sample: false,
-      streamer,
-      stopping_criteria: stopper,
-    };
-    await generator(
+    const current = loaded;
+    const prompt = current.tokenizer.apply_chat_template(
       [
         { role: 'system', content: request.systemPrompt },
-        {
-          role: 'user',
-          content: `Using only the information above, answer this question: ${request.question}`,
-        },
+        { role: 'user', content: buildUserPrompt(request.question) },
       ],
-      options as Parameters<TextGenerationPipeline>[1],
-    );
+      { add_generation_prompt: true, truncation: true },
+    ) as { input_ids: Tensor; attention_mask: Tensor };
+    const ids = prompt.input_ids.data as BigInt64Array;
+    meter.addPrompt(ids.length);
+
+    let reused: ReusedPrefix<Tensor> | null = null;
+    if (prefixCache.supported) {
+      reused = prefixCache.reuse(ids);
+      cache = new DynamicCache(reused?.states);
+    }
+    try {
+      await runModel(current, prompt, cache, request.maxNewTokens, onText, onTokens);
+      meter.setCachedPrefix(reused?.length ?? 0);
+    } catch (error) {
+      if (!cache || hasOutput) throw error;
+      console.warn('[web-slm] Generation with a KV cache failed, trying without.', error);
+      prefixCache.clear();
+      await cache.dispose();
+      cache = null;
+      await runModel(current, prompt, null, request.maxNewTokens, onText, onTokens);
+      meter.setCachedPrefix(0);
+    }
     post({
       type: 'complete',
       id,
@@ -305,10 +344,14 @@ async function generate(request: GenerateRequest): Promise<void> {
       aborted: stopper.interrupted,
       metrics: meter.read(),
     });
+    // After the answer is out, since the copy takes a moment.
+    if (cache) await prefixCache.store(ids, cache).catch(() => prefixCache.clear());
   } catch (error) {
+    prefixCache.clear();
     post({ type: 'generate-error', id, message: messageOf(error) });
   } finally {
     activeId = null;
+    await cache?.dispose();
   }
 }
 
